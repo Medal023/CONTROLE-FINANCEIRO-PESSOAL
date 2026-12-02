@@ -22,3 +22,5 @@
 .general-notes{max-width:920px}
 .general-notes label{display:grid;gap:8px}
 .general-notes textarea{min-height:320px}
+
+.move-debt{display:block;margin-top:8px;padding:5px 9px;border:1px solid #c8d7fb;border-radius:8px;background:#f1f5ff;color:#245de1;font:inherit;font-size:.83rem;cursor:pointer}.move-debt:hover{background:#e3ebff}.debt-description{padding:0 18px;color:#52678d}.debt-table{min-width:760px}.debt-table td strong{display:block}.debt-table td .hint{display:block;margin-top:4px}.debt-table td .installment{display:block}.debt-table td:last-child button{white-space:nowrap}

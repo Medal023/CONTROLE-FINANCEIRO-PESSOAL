@@ -6,8 +6,8 @@ import {SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY} from './supabase-config.js';
 const el=id=>document.getElementById(id);
 const legacyStorage='controle-financeiro-pessoal-v1';
 let storage='';
-const fallback={version:1,records:{},agenda:''};
-let data={...fallback,records:{}};
+const fallback={version:1,records:{},agenda:'',debts:[]};
+let data={...fallback,records:{},debts:[]};
 let activeUser=null, syncRevision=0, syncTimer=null, pendingLocalData=null, authMode='signin', loadingUserId=null;
 const supabase=createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY,{auth:{autoRefreshToken:true,persistSession:true,detectSessionInUrl:true}});
 let view='month', settingsTab='import', year='2026', month='0', editing=null, filter='', importMode='spreadsheet';
@@ -78,7 +78,7 @@ function setAuthMode(mode){
 }
 
 function hasRecords(value){
-  return Boolean(value&&((Object.keys(value.records||{}).length>0)||value.agenda||value.items?.length));
+  return Boolean(value&&((Object.keys(value.records||{}).length>0)||value.agenda||value.items?.length||value.debts?.length));
 }
 
 function localDataFor(key){
@@ -131,7 +131,7 @@ async function loadAccount(session){
   setAuthMessage('Carregando os dados da sua conta…');
   activeUser=user;
   storage=legacyStorage+':'+owner;
-  data={...fallback,records:{}};
+  data={...fallback,records:{},debts:[]};
   el('syncStatus').textContent='Carregando seus dados…';
   const {data:row,error}=await supabase.from('controle_financeiro_ledgers').select('state,revision').eq('owner',owner).maybeSingle();
   if(activeUser?.id!==owner)return;
@@ -214,20 +214,20 @@ function render(){
   const availableMonths=[...months.map((_,i)=>String(i)),...Object.keys(data.records).filter(k=>k.startsWith(year+'-')&&k.split('-').length>2).map(k=>k.slice(5))];
   if(!availableMonths.includes(month)) month='0';
   el('month').innerHTML=availableMonths.map(key=>'<option value="'+key+'" '+(key===month?'selected':'')+'>'+monthLabel(key)+'</option>').join('');
-  el('periodControls').hidden=view==='settings'||view==='notes';
+  el('periodControls').hidden=view==='settings'||view==='notes'||view==='debts';
   document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',String(b.dataset.view===view)));
   const p=get(), s=stats(p);
-  el('title').textContent=view==='dash'?'Dashboard financeiro':view==='notes'?'Bloco de anotações':view==='settings'?'Configurações':monthLabel(month)+' de '+year;
-  el('subtitle').textContent=view==='dash'?'Comparativo anual e detalhamento do mês selecionado.':view==='notes'?'Anotações gerais do controle financeiro.':view==='settings'?'Importe a planilha e organize os dados do painel.':'Contas, valores e situação de pagamento do mês.';
-  el('cards').hidden=view==='notes'||view==='settings';
-  el('cards').innerHTML=view==='notes'||view==='settings'?'':[['Total de débitos',fmt(s.total)],['Salário / receita',p.income===null?'—':fmt(s.income)],['Saldo líquido',fmt(s.balance)],['Ticket / benefício',p.ticket===null?(p.ticketText||'—'):fmt(p.ticket)]].map(([label,value],i)=>'<div class="metric"><span>'+label+'</span><strong class="'+(i===2&&s.balance<0?'negative':'')+'">'+esc(value)+'</strong></div>').join('');
-  el('content').innerHTML=view==='month'?renderMonth(p,s):view==='dash'?renderDashboard(p):view==='notes'?renderNotes():renderSettings();
+  el('title').textContent=view==='dash'?'Dashboard financeiro':view==='debts'?'Dívidas':view==='notes'?'Bloco de anotações':view==='settings'?'Configurações':monthLabel(month)+' de '+year;
+  el('subtitle').textContent=view==='dash'?'Comparativo anual e detalhamento do mês selecionado.':view==='debts'?'Dívidas movidas do controle mensal, com opção de retorno ao mês de origem.':view==='notes'?'Anotações gerais do controle financeiro.':view==='settings'?'Importe a planilha e organize os dados do painel.':'Contas, valores e situação de pagamento do mês.';
+  el('cards').hidden=view==='notes'||view==='settings'||view==='debts';
+  el('cards').innerHTML=view==='notes'||view==='settings'||view==='debts'?'':[['Total de débitos',fmt(s.total)],['Salário / receita',p.income===null?'—':fmt(s.income)],['Saldo líquido',fmt(s.balance)],['Ticket / benefício',p.ticket===null?(p.ticketText||'—'):fmt(p.ticket)]].map(([label,value],i)=>'<div class="metric"><span>'+label+'</span><strong class="'+(i===2&&s.balance<0?'negative':'')+'">'+esc(value)+'</strong></div>').join('');
+  el('content').innerHTML=view==='month'?renderMonth(p,s):view==='dash'?renderDashboard(p):view==='debts'?renderDebts():view==='notes'?renderNotes():renderSettings();
 }
 const installmentLabel=item=>item?.installment?'Parcela '+item.installment.number+'/'+item.installment.count:'';
 
 function table(p,s,editable){
   const rows=p.items.filter(item=>!editable||!filter||statusKey(item.status)===statusKey(filter));
-  const list=rows.map(item=>'<tr><td><button class="entry" data-edit="'+esc(item.id)+'">'+esc(item.name)+'</button>'+(item.installment?'<span class="installment">'+installmentLabel(item)+'</span>':'')+(item.description?'<span class="hint">'+esc(item.description)+'</span>':'')+(item.note?'<span class="hint">Com anotação</span>':'')+'</td><td class="amount">'+esc(item.amount===null?(item.valueLabel||'—'):fmt(item.amount))+'</td><td>'+(editable?'<select aria-label="Controle de '+esc(item.name)+'" data-status="'+esc(item.id)+'" class="status '+color(item.status)+'">'+options(statuses([item.status]),item.status)+'</select>':'<span class="status '+color(item.status)+'">'+esc(item.status)+'</span>')+'</td></tr>').join('');
+  const list=rows.map(item=>'<tr><td><button class="entry" data-edit="'+esc(item.id)+'">'+esc(item.name)+'</button>'+(item.installment?'<span class="installment">'+installmentLabel(item)+'</span>':'')+(item.description?'<span class="hint">'+esc(item.description)+'</span>':'')+(item.note?'<span class="hint">Com anotação</span>':'')+(editable?'<button type="button" class="move-debt" data-move-debt="'+esc(item.id)+'">Mover para Dívidas</button>':'')+'</td><td class="amount">'+esc(item.amount===null?(item.valueLabel||'—'):fmt(item.amount))+'</td><td>'+(editable?'<select aria-label="Controle de '+esc(item.name)+'" data-status="'+esc(item.id)+'" class="status '+color(item.status)+'">'+options(statuses([item.status]),item.status)+'</select>':'<span class="status '+color(item.status)+'">'+esc(item.status)+'</span>')+'</td></tr>').join('');
   return '<div class="table-wrap"><table><thead><tr><th scope="col">'+esc(monthLabel(month).toUpperCase())+'</th><th scope="col" class="amount">VALORES</th><th scope="col">CONTROLE</th></tr></thead><tbody>'+ (list||'<tr><td colspan="3" class="empty">'+(filter&&editable?'Nenhuma dívida com esse status.':'Nenhuma dívida neste mês.')+'</td></tr>')+'</tbody>'+(editable?'<tfoot><tr class="total"><td>Total</td><td class="amount">'+fmt(s.total)+'</td><td>Débitos</td></tr><tr class="income"><td>Salário</td><td class="amount">'+(p.income===null?'—':fmt(s.income))+'</td><td>Receita</td></tr><tr class="balance"><td>Líquido</td><td class="amount '+(s.balance<0?'negative':'')+'">'+fmt(s.balance)+'</td><td>Sobra</td></tr><tr class="ticket"><td>Ticket</td><td class="amount">'+esc(p.ticket===null?(p.ticketText||'—'):fmt(p.ticket))+'</td><td>Benefício</td></tr></tfoot>':'')+'</table></div>';
 }
 function renderMonth(p,s){
@@ -244,6 +244,35 @@ function renderDashboard(p){
 }
 function renderNotes(){
   return '<section class="panel pad general-notes"><label>Anotações<textarea aria-label="Anotações gerais" data-field="agenda" rows="16" placeholder="Escreva suas anotações gerais aqui">'+esc(data.agenda)+'</textarea></label></section>';
+}
+function renderDebts(){
+  const debts=data.debts||[];
+  const total=debts.reduce((sum,item)=>sum+(Number.isFinite(item.amount)?item.amount:0),0);
+  const rows=debts.map(item=>'<tr><td><strong>'+esc(item.name)+'</strong>'+(item.installment?'<span class="installment">'+installmentLabel(item)+'</span>':'')+(item.description?'<span class="hint">'+esc(item.description)+'</span>':'')+(item.note?'<span class="hint">Com anotação</span>':'')+'<span class="hint">Origem: '+esc(periodName(item.originPeriod))+'</span></td><td class="amount">'+esc(item.amount===null?(item.valueLabel||'—'):fmt(item.amount))+'</td><td><select aria-label="Controle de '+esc(item.name)+'" data-debt-status="'+esc(item.id)+'" class="status '+color(item.status)+'">'+options(statuses([item.status]),item.status)+'</select></td><td><button type="button" data-return-debt="'+esc(item.id)+'">Voltar ao mês</button></td></tr>').join('');
+  return '<section class="panel"><div class="panel-head"><h2>Dívidas</h2><span>'+debts.length+' lançamento(s) · '+fmt(total)+'</span></div><p class="debt-description">Os lançamentos nesta aba ficam fora dos totais mensais. Você pode devolvê-los ao mês de origem a qualquer momento.</p><div class="table-wrap"><table class="debt-table"><thead><tr><th>DÍVIDA</th><th class="amount">VALOR</th><th>CONTROLE</th><th>AÇÃO</th></tr></thead><tbody>'+(rows||'<tr><td colspan="4" class="empty">Nenhuma dívida movida para esta aba.</td></tr>')+'</tbody></table></div></section>';
+}
+const periodName=key=>{const [y,m]=String(key||'').split('-');return (months[Number(m)]||'Mês')+' de '+y};
+function moveToDebts(id){
+  const period=periodKey();
+  const source=get(period);
+  const index=source.items.findIndex(item=>item.id===id);
+  if(index<0)return;
+  const [item]=source.items.splice(index,1);
+  data.debts??=[];
+  data.debts.push({...item,originPeriod:period,movedAt:new Date().toISOString()});
+  save();el('message').textContent='Débito movido para a aba Dívidas.';render();
+}
+function returnDebtToMonth(id){
+  const index=(data.debts||[]).findIndex(item=>item.id===id);
+  if(index<0)return;
+  const [debt]=data.debts.splice(index,1);
+  const period=debt.originPeriod||periodKey();
+  data.records[period]??=empty();
+  const {originPeriod,movedAt,...item}=debt;
+  data.records[period].items.push(item);
+  const [targetYear,targetMonth]=period.split('-');
+  year=targetYear;month=targetMonth;view='month';filter='';
+  save();el('message').textContent='Débito devolvido ao mês de origem.';render();
 }
 function renderSettings(){
   const info=data.importInfo;
@@ -366,6 +395,8 @@ el('content').onclick=e=>{
   if(!button)return;
   if(button.id==='add') edit(null);
   if(button.dataset.edit) edit(button.dataset.edit);
+  if(button.dataset.moveDebt) moveToDebts(button.dataset.moveDebt);
+  if(button.dataset.returnDebt) returnDebtToMonth(button.dataset.returnDebt);
   if(button.dataset.month!=null){month=button.dataset.month;filter='';render()}
 };
 el('content').oninput=e=>{
@@ -381,6 +412,10 @@ el('content').oninput=e=>{
 el('content').onchange=e=>{
   const t=e.target;
   if(t.id==='filter'){filter=t.value;render()}
+  if(t.dataset.debtStatus){
+    const debt=(data.debts||[]).find(item=>item.id===t.dataset.debtStatus);
+    if(debt){debt.status=t.value;save();render()}
+  }
   if(t.dataset.status){
     const item=currentItems().find(i=>i.id===t.dataset.status);
     if(item){item.status=t.value;save();render()}
@@ -397,6 +432,15 @@ function validateBackup(backup){
   const numeric=n=>n===null||typeof n==='number'&&Number.isFinite(n);
   const optionalText=s=>s==null||typeof s==='string';
   if(backup?.version!==1||!backup.records||typeof backup.records!=='object'||Array.isArray(backup.records)||!optionalText(backup.agenda)) throw Error('Backup inválido.');
+  backup.debts??=[];
+  if(!Array.isArray(backup.debts))throw Error('O backup contém uma lista de dívidas inválida.');
+  const debtIds=new Set();
+  for(const debt of backup.debts){
+    if(!debt||typeof debt.id!=='string'||!debt.id||debtIds.has(debt.id)||typeof debt.name!=='string'||!numeric(debt.amount)||typeof debt.status!=='string'||!/^\d{4}-(?:[0-9]|1[01])$/.test(debt.originPeriod)||!optionalText(debt.note)||!optionalText(debt.description)||!optionalText(debt.valueLabel))throw Error('O backup contém uma dívida movida inválida.');
+    const installment=debt.installment;
+    if(installment!=null&&(!Number.isInteger(installment.number)||!Number.isInteger(installment.count)||installment.count<2||installment.count>maxInstallments||installment.number<1||installment.number>installment.count))throw Error('O backup contém uma parcela inválida.');
+    debtIds.add(debt.id);
+  }
   for(const [key,p] of Object.entries(backup.records)){
     if(!/^\d{4}-(?:[0-9]|1[01])(?:-\d+)?$/.test(key)||!p||!Array.isArray(p.items)||!numeric(p.income)||!numeric(p.ticket)||!optionalText(p.note)||!optionalText(p.ticketText))throw Error('O backup contém um mês inválido.');
     if(p.original&&(!numeric(p.original.total)||!numeric(p.original.balance)))throw Error('O backup contém totais inválidos.');
@@ -421,13 +465,14 @@ el('file').onchange=async e=>{
     const json=importMode==='backup';
     const next=validateBackup(json?JSON.parse(await file.text()):await readWorkbook(file));
     const replace=el('replaceExisting')?.checked??true;
-    if(replace&&(Object.keys(data.records).length||data.agenda)&&!confirm('Substituir os dados desta conta pelo arquivo selecionado?')){el('message').textContent='Operação cancelada.';return}
+    if(replace&&(Object.keys(data.records).length||data.agenda||(data.debts||[]).length)&&!confirm('Substituir os dados desta conta pelo arquivo selecionado?')){el('message').textContent='Operação cancelada.';return}
     if(!replace&&!json){
       for(const [key,period] of Object.entries(next.records))data.records[key]=period;
       if(next.agenda)data.agenda=next.agenda;
       next.records=data.records;
       next.agenda=data.agenda;
     }
+    if(!json)next.debts=data.debts||[];
     if(!json)next.importInfo={fileName:file.name,importedAt:new Date().toLocaleString('pt-BR'),monthCount:Object.keys(next.records).length};
     data=next;
     const keys=Object.keys(data.records).sort();
