@@ -26,3 +26,26 @@ export function allocateInstallments(year, month, total, count) {
     };
   });
 }
+
+export function allocateRecurringPayments(year, month, amount, count) {
+  if (!Number.isInteger(count) || count < 2 || count > maxInstallments) {
+    throw new Error('Informe de 2 a ' + maxInstallments + ' pagamentos recorrentes.');
+  }
+  const cents = Math.round(amount * 100);
+  if (!Number.isSafeInteger(cents) || cents < 1) {
+    throw new Error('Informe um valor de pelo menos R$ 0,01 por pagamento.');
+  }
+  const start = Number(month.split('-')[0]);
+  if (Number(year) + Math.floor((start + count - 1) / 12) > 9999) {
+    throw new Error('Os pagamentos ultrapassam o último ano disponível.');
+  }
+  return Array.from({ length: count }, (_, index) => {
+    const offset = start + index;
+    return {
+      year: String(Number(year) + Math.floor(offset / 12)),
+      month: index === 0 ? month : String(offset % 12),
+      amount: cents / 100,
+      installment: { number: index + 1, count, type: 'recurrence' },
+    };
+  });
+}

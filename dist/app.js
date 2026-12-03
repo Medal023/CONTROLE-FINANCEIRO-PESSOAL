@@ -1,5 +1,5 @@
 import {months,readWorkbook} from './import.js';
-import {allocateInstallments, maxInstallments} from './installments.js';
+import {allocateInstallments, allocateRecurringPayments, maxInstallments} from './installments.js';
 import {createClient} from '@supabase/supabase-js';
 import {SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY} from './supabase-config.js';
 
@@ -230,7 +230,7 @@ function render(){
   el('cards').innerHTML=view==='notes'||view==='settings'||view==='debts'?'':[['Total de débitos',fmt(s.total)],['Salário / receita',p.income===null?'—':fmt(s.income)],['Saldo líquido',fmt(s.balance)],['Ticket / benefício',p.ticket===null?(p.ticketText||'—'):fmt(p.ticket)]].map(([label,value],i)=>'<div class="metric"><span>'+label+'</span><strong class="'+(i===2&&s.balance<0?'negative':'')+'">'+esc(value)+'</strong></div>').join('');
   el('content').innerHTML=view==='month'?renderMonth(p,s):view==='dash'?renderDashboard(p):view==='debts'?renderDebts():view==='notes'?renderNotes():renderSettings();
 }
-const installmentLabel=item=>item?.installment?'Parcela '+item.installment.number+'/'+item.installment.count:'';
+const installmentLabel=item=>item?.installment?(item.installment.type==='recurrence'?'Pagamento recorrente ':'Parcela ')+item.installment.number+'/'+item.installment.count:'';
 
 function table(p,s,editable){
   const rows=p.items.filter(item=>!editable||!filter||statusKey(item.status)===statusKey(filter));
@@ -290,37 +290,48 @@ function renderSettings(){
   return '<section class="settings"><nav class="settings-tabs" aria-label="Abas de configurações"><button data-settings-tab="import" aria-current="'+(settingsTab==='import')+'">Importação de planilha</button><button data-settings-tab="backup" aria-current="'+(settingsTab==='backup')+'">Dados e backup</button><button data-settings-tab="appearance" aria-current="'+(settingsTab==='appearance')+'">Aparência</button></nav>'+(settingsTab==='import'?importPanel:settingsTab==='backup'?backupPanel:appearancePanel)+'</section>';
 }
 function installmentCount() {
-  return control('payment').value==='credit'?control('count').valueAsNumber:1;
+  if(control('payment').value==='credit')return control('count').valueAsNumber;
+  return control('recurrence').value==='monthly'?control('recurrenceCount').valueAsNumber:1;
 }
 
 function updatePayment() {
   const credit=control('payment').value==='credit';
+  if(credit)control('recurrence').value='none';
+  const recurring=!credit&&control('recurrence').value==='monthly';
   const count=installmentCount();
   const divided=credit&&count>1&&!editing;
+  const repeat=recurring&&!editing;
   el('countField').hidden=!credit;
   control('count').disabled=!credit||Boolean(editing);
   control('count').required=credit&&!editing;
   control('count').max=maxInstallments;
-  control('amount').required=divided;
-  control('amount').min=divided?'0.01':'';
+  el('recurrenceCountField').hidden=!recurring;
+  control('recurrence').disabled=credit||Boolean(editing);
+  control('recurrenceCount').disabled=!recurring||Boolean(editing);
+  control('recurrenceCount').required=repeat;
+  control('recurrenceCount').max=maxInstallments;
+  el('recurrenceHint').hidden=!credit;
+  control('amount').required=divided||repeat;
+  control('amount').min=divided||repeat?'0.01':'';
   control('amount').setCustomValidity('');
-  el('amountLabel').textContent=editing&&el('installmentInfo').textContent?'Valor da parcela (R$)':divided?'Valor total da compra (R$)':'Valor (R$)';
+  el('amountLabel').textContent=editing&&el('installmentInfo').textContent?'Valor do pagamento (R$)':divided?'Valor total da compra (R$)':repeat?'Valor por pagamento (R$)':'Valor (R$)';
   const preview=el('installmentPreview');
   preview.textContent=credit&&!divided?'Em 1x, a dívida fica apenas no mês selecionado.':'';
-  if(!divided)return;
-  preview.textContent='As parcelas começam em '+monthLabel(month)+' de '+year+'.';
-  if(!control('amount').value||!control('count').validity.valid||!control('amount').validity.valid)return;
+  if(!divided&&!repeat)return;
+  preview.textContent=repeat?'Os pagamentos começam em '+monthLabel(month)+' de '+year+'.':'As parcelas começam em '+monthLabel(month)+' de '+year+'.';
+  const countControl=repeat?control('recurrenceCount'):control('count');
+  if(!control('amount').value||!countControl.validity.valid||!control('amount').validity.valid)return;
   try {
-    const installments=allocateInstallments(year,month,control('amount').valueAsNumber,count);
-    const first=installments[0], last=installments.at(-1);
+    const schedule=repeat?allocateRecurringPayments(year,month,control('amount').valueAsNumber,count):allocateInstallments(year,month,control('amount').valueAsNumber,count);
+    const first=schedule[0], last=schedule.at(-1);
     const values=first.amount===last.amount?fmt(first.amount):fmt(last.amount)+' a '+fmt(first.amount);
-    preview.textContent=count+' parcelas de '+values+' · '+monthLabel(month)+' de '+year+' até '+monthLabel(last.month)+' de '+last.year+'.';
+    preview.textContent=repeat?count+' pagamentos de '+values+' · '+monthLabel(month)+' de '+year+' até '+monthLabel(last.month)+' de '+last.year+'.':count+' parcelas de '+values+' · '+monthLabel(month)+' de '+year+' até '+monthLabel(last.month)+' de '+last.year+'.';
   } catch(error) {
     preview.textContent=error.message;
     control('amount').setCustomValidity(error.message);
   }
 }
-for(const field of ['payment','count','amount']) control(field).addEventListener('input',updatePayment);
+for(const field of ['payment','count','recurrence','recurrenceCount','amount']) control(field).addEventListener(['payment','recurrence'].includes(field)?'change':'input',updatePayment);
 
 function edit(id){
   const item=currentItems().find(i=>i.id===id);
@@ -338,6 +349,8 @@ function edit(id){
   el('installmentInfo').textContent=item?.installment?installmentLabel(item)+' · alterações valem para este lançamento.':'';
   control('payment').value='single';
   control('count').value='1';
+  control('recurrence').value='none';
+  control('recurrenceCount').value='2';
   updatePayment();
   el('editor').showModal();
 }
@@ -354,7 +367,9 @@ form.addEventListener('submit',event=>{
   }else{
     let schedule;
     try {
-      schedule=allocateInstallments(year,month,fields.amount,installmentCount());
+      schedule=control('payment').value!=='credit'&&control('recurrence').value==='monthly'
+        ?allocateRecurringPayments(year,month,fields.amount,installmentCount())
+        :allocateInstallments(year,month,fields.amount,installmentCount());
     } catch(error) {
       control('amount').setCustomValidity(error.message);
       control('amount').reportValidity();
@@ -364,7 +379,7 @@ form.addEventListener('submit',event=>{
       const destination=data.records[entry.year+'-'+entry.month]??=empty();
       destination.items.push({...fields,id:crypto.randomUUID(),valueLabel:'',amount:entry.amount,status:index===0?fields.status:'Falta pagar',...(entry.installment&&{installment:entry.installment})});
     }
-    if(schedule.length>1)el('message').textContent=schedule.length+' parcelas lançadas nos meses correspondentes.';
+    if(schedule.length>1)el('message').textContent=schedule[0].installment?.type==='recurrence'?schedule.length+' pagamentos recorrentes lançados nos meses correspondentes.':schedule.length+' parcelas lançadas nos meses correspondentes.';
   }
   save();
   el('editor').close();
