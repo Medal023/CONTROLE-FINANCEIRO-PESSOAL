@@ -1,9 +1,9 @@
-const CACHE_NAME='controle-financeiro-pwa-v2';
+const CACHE_NAME='controle-financeiro-pwa-v4';
 const SHELL_FILES=[
   './',
   './index.html',
   './style.css',
-  './app.bundle.js',
+  './app.bundle.js?v=4',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',

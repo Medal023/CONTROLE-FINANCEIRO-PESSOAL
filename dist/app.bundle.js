@@ -21229,6 +21229,10 @@ var syncTimer = null;
 var pendingLocalData = null;
 var authMode = "signin";
 var loadingUserId = null;
+var syncPending = false;
+var syncInProgress = null;
+var syncConflict = false;
+var syncAccountVersion = 0;
 var supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, { auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: true } });
 var view = "month";
 var settingsTab = "import";
@@ -21339,12 +21343,20 @@ function localDataFor(key) {
 }
 function hasPendingCloudSync() {
   try {
-    return Boolean(storage && localStorage.getItem(storage + ":pending") === "1");
+    return syncPending || Boolean(storage && localStorage.getItem(storage + ":pending") === "1");
   } catch {
-    return false;
+    return syncPending;
   }
 }
+function saveLocalAndMarkPending() {
+  try {
+    localStorage.setItem(storage, JSON.stringify(data));
+  } catch {
+  }
+  markPendingCloudSync(true);
+}
 function markPendingCloudSync(pending) {
+  syncPending = pending;
   try {
     if (storage) {
       if (pending) localStorage.setItem(storage + ":pending", "1");
@@ -21356,6 +21368,10 @@ function markPendingCloudSync(pending) {
 function scheduleCloudSync() {
   if (!activeUser) return;
   markPendingCloudSync(true);
+  if (syncConflict) {
+    showSyncConflict();
+    return;
+  }
   if (!navigator.onLine) {
     el("syncStatus").textContent = "Offline \xB7 dados salvos neste aparelho";
     return;
@@ -21366,45 +21382,74 @@ function scheduleCloudSync() {
     writeCloudState();
   }, 600);
 }
+function showSyncConflict() {
+  syncConflict = true;
+  el("syncStatus").textContent = "Sincroniza\xE7\xE3o pausada: as vers\xF5es deste aparelho e da conta s\xE3o diferentes. Exporte um backup em Configura\xE7\xF5es.";
+  el("syncStatus").classList.add("sync-error");
+}
 async function writeCloudState() {
   clearTimeout(syncTimer);
-  if (!activeUser) return;
+  if (!activeUser || !syncPending || syncConflict) return;
   if (!navigator.onLine) {
     el("syncStatus").textContent = "Offline \xB7 dados salvos neste aparelho";
     return;
   }
+  if (syncInProgress) return syncInProgress;
+  const accountVersion = syncAccountVersion;
   const owner = activeUser.id;
-  const nextRevision = syncRevision + 1;
-  const snapshot = JSON.parse(JSON.stringify(data));
-  const { error } = await supabase.from("controle_financeiro_ledgers").upsert({
-    owner,
-    revision: nextRevision,
-    state: snapshot,
-    updated_at: (/* @__PURE__ */ new Date()).toISOString()
-  }, { onConflict: "owner" });
-  if (activeUser?.id !== owner) return;
-  if (error) {
-    el("syncStatus").textContent = "N\xE3o foi poss\xEDvel sincronizar. Os dados continuam neste dispositivo.";
-    el("syncStatus").classList.add("sync-error");
-    return;
-  }
-  syncRevision = nextRevision;
+  const baseRevision = syncRevision;
+  const nextRevision = baseRevision + 1;
+  const snapshot = JSON.stringify(data);
+  const payload = { revision: nextRevision, state: JSON.parse(snapshot), updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+  const ledger = supabase.from("controle_financeiro_ledgers");
+  const request = baseRevision === 0 ? ledger.insert({ owner, ...payload }).select("revision").maybeSingle() : ledger.update(payload).eq("owner", owner).eq("revision", baseRevision).select("revision").maybeSingle();
+  const saving = (async () => {
+    const result = await request;
+    if (accountVersion !== syncAccountVersion) return false;
+    if (["23505", "CF001"].includes(result.error?.code) || !result.error && !result.data) {
+      showSyncConflict();
+      return false;
+    }
+    if (result.error) {
+      el("syncStatus").textContent = "N\xE3o foi poss\xEDvel sincronizar. Os dados continuam neste dispositivo.";
+      el("syncStatus").classList.add("sync-error");
+      return false;
+    }
+    syncRevision = nextRevision;
+    try {
+      localStorage.setItem(storage + ":revision", String(syncRevision));
+    } catch {
+    }
+    if (snapshot === JSON.stringify(data)) {
+      markPendingCloudSync(false);
+      el("syncStatus").textContent = "Sincronizado";
+      el("syncStatus").classList.remove("sync-error");
+    }
+    return true;
+  })();
+  syncInProgress = saving;
+  let saved;
   try {
-    localStorage.setItem(storage + ":revision", String(syncRevision));
-  } catch {
+    saved = await saving;
+  } finally {
+    if (syncInProgress === saving) syncInProgress = null;
   }
-  markPendingCloudSync(false);
-  el("syncStatus").textContent = "Sincronizado";
-  el("syncStatus").classList.remove("sync-error");
+  if (accountVersion !== syncAccountVersion) return;
+  if (saved && syncPending) await writeCloudState();
 }
 async function flushCloudState() {
-  if (!activeUser) return;
-  clearTimeout(syncTimer);
   await writeCloudState();
+  if (syncInProgress) await writeCloudState();
 }
 async function loadAccount(session) {
   const user = session.user;
   const owner = user.id;
+  const accountVersion = ++syncAccountVersion;
+  syncPending = false;
+  syncConflict = false;
+  syncInProgress = null;
+  syncRevision = 0;
+  el("syncStatus").classList.remove("sync-error");
   showAuth();
   setAuthMessage("Carregando os dados da sua conta\u2026");
   activeUser = user;
@@ -21412,11 +21457,12 @@ async function loadAccount(session) {
   data = { ...fallback, records: {}, debts: [] };
   el("syncStatus").textContent = "Carregando seus dados\u2026";
   const { data: row, error } = await supabase.from("controle_financeiro_ledgers").select("state,revision").eq("owner", owner).maybeSingle();
-  if (activeUser?.id !== owner) return;
+  if (accountVersion !== syncAccountVersion) return;
   if (error) {
     const accountCache2 = localDataFor(storage);
     if (accountCache2) {
       data = accountCache2;
+      syncPending = hasPendingCloudSync();
       try {
         syncRevision = Number(localStorage.getItem(storage + ":revision")) || 0;
       } catch {
@@ -21435,17 +21481,20 @@ async function loadAccount(session) {
   }
   if (row) {
     const accountCache2 = localDataFor(storage);
-    if (hasPendingCloudSync() && accountCache2) {
+    let cachedRevision = 0;
+    try {
+      cachedRevision = Number(localStorage.getItem(storage + ":revision")) || 0;
+    } catch {
+    }
+    if (accountCache2 && (hasPendingCloudSync() || cachedRevision > Number(row.revision))) {
       data = accountCache2;
-      try {
-        syncRevision = Number(localStorage.getItem(storage + ":revision")) || 0;
-      } catch {
-        syncRevision = 0;
-      }
+      syncRevision = cachedRevision;
+      markPendingCloudSync(true);
       pendingLocalData = null;
       el("localImportPrompt").hidden = true;
       showApp();
-      await writeCloudState();
+      if (syncRevision !== Number(row.revision)) showSyncConflict();
+      else await writeCloudState();
       return;
     }
     try {
@@ -21475,11 +21524,12 @@ async function loadAccount(session) {
     syncRevision = 0;
   }
   const accountCache = localDataFor(storage);
-  if (accountCache && hasRecords(accountCache)) {
+  if (accountCache && (hasPendingCloudSync() || hasRecords(accountCache))) {
     data = accountCache;
     showApp();
     markPendingCloudSync(true);
-    await writeCloudState();
+    if (syncRevision > 0) showSyncConflict();
+    else await writeCloudState();
     return;
   }
   const legacy = localDataFor(legacyStorage);
@@ -21500,12 +21550,20 @@ async function loadAccount(session) {
   pendingLocalData = null;
   data = { ...fallback, records: {} };
   showApp();
-  markPendingCloudSync(true);
+  if (syncRevision > 0) {
+    showSyncConflict();
+    return;
+  }
+  saveLocalAndMarkPending();
   await writeCloudState();
 }
 async function handleAuthState(session) {
   if (!session) {
+    ++syncAccountVersion;
     clearTimeout(syncTimer);
+    syncInProgress = null;
+    syncPending = false;
+    syncConflict = false;
     activeUser = null;
     storage = "";
     data = { ...fallback, records: {} };
@@ -21661,7 +21719,8 @@ function renderSettings() {
   const info = data.importInfo;
   const imported = info?.fileName ? '<div class="import-summary"><strong>Planilha importada</strong><span>' + esc(info.fileName) + "</span><span>" + Number(info.monthCount || 0) + " meses \xB7 " + esc(info.importedAt || "") + "</span></div>" : '<p class="hint">Nenhuma planilha foi importada nesta conta ainda.</p>';
   const importPanel = '<section class="panel pad"><h2>Alimentar o painel pela planilha</h2><p>Importe sua planilha Excel para preencher os meses, os lan\xE7amentos e o dashboard. Os dados importados ficam sincronizados com sua conta.</p>' + imported + '<label class="settings-option"><input id="replaceExisting" type="checkbox" checked> Substituir os dados atuais pelos dados do arquivo importado</label><p class="hint">A importa\xE7\xE3o atualiza o painel assim que termina. Exporte um backup antes de substituir dados que queira guardar.</p><button class="primary" id="import">Escolher planilha Excel</button></section>';
-  const backupPanel = '<section class="panel pad"><h2>Backup dos dados</h2><p>Exporte uma c\xF3pia dos lan\xE7amentos e das anota\xE7\xF5es para guardar ou transferir para outra conta.</p><div class="tools"><button id="backup" class="primary">Exportar backup</button><button id="restoreBackup">Restaurar backup</button></div><p class="hint">Restaurar backup substitui os dados desta conta.</p><hr><h2>Planilha</h2><p>Baixe os lan\xE7amentos em CSV para abrir no Excel. Para restaurar todos os dados do painel, use o backup JSON acima.</p><div class="tools"><button id="downloadSheet">Baixar planilha no dispositivo</button><button id="shareSheet">Compartilhar planilha (Google Drive)</button><button id="import">Importar Excel do dispositivo</button><a href="https://drive.google.com/" target="_blank" rel="noopener noreferrer">Abrir Google Drive</a></div><label class="settings-option"><input id="replaceExisting" type="checkbox"> Substituir os dados mensais</label><p class="hint">Para importar do Drive, selecione-o no explorador de arquivos ou baixe o Excel no Drive primeiro. Para salvar, escolha Drive no menu de compartilhamento, se dispon\xEDvel, ou envie o CSV baixado pelo site do Drive.</p></section>';
+  const cloudHistory = '<hr><h2>Hist\xF3rico na nuvem</h2><p>Consulte e baixe as vers\xF5es salvas na sua conta. Para usar uma vers\xE3o baixada, escolha Restaurar backup acima.</p><button type="button" id="loadCloudBackups">Ver backups da conta</button><p id="cloudBackupStatus" role="status"></p><div id="cloudBackupList"></div>';
+  const backupPanel = '<section class="panel pad"><h2>Backup dos dados</h2><p>Exporte uma c\xF3pia dos lan\xE7amentos e das anota\xE7\xF5es para guardar ou transferir para outra conta.</p><div class="tools"><button id="backup" class="primary">Exportar backup</button><button id="restoreBackup">Restaurar backup</button></div><p class="hint">Restaurar backup substitui os dados desta conta.</p>' + cloudHistory + '<hr><h2>Planilha</h2><p>Baixe os lan\xE7amentos em CSV para abrir no Excel. Para restaurar todos os dados do painel, use o backup JSON acima.</p><div class="tools"><button id="downloadSheet">Baixar planilha no dispositivo</button><button id="shareSheet">Compartilhar planilha (Google Drive)</button><button id="import">Importar Excel do dispositivo</button><a href="https://drive.google.com/" target="_blank" rel="noopener noreferrer">Abrir Google Drive</a></div><label class="settings-option"><input id="replaceExisting" type="checkbox"> Substituir os dados mensais</label><p class="hint">Para importar do Drive, selecione-o no explorador de arquivos ou baixe o Excel no Drive primeiro. Para salvar, escolha Drive no menu de compartilhamento, se dispon\xEDvel, ou envie o CSV baixado pelo site do Drive.</p></section>';
   const appearancePanel = '<section class="panel pad"><h2>Apar\xEAncia</h2><p>Escolha o tema usado no painel financeiro. A altera\xE7\xE3o \xE9 aplicada imediatamente e fica salva neste navegador.</p><label for="themeChoice">Tema do painel<select id="themeChoice"><option value="light" ' + (theme === "light" ? "selected" : "") + '>Dia \u2014 tema claro</option><option value="dark" ' + (theme === "dark" ? "selected" : "") + '>Noite \u2014 tema escuro</option></select></label><p class="hint">Sua escolha pode ser diferente em cada dispositivo ou navegador.</p></section>';
   return '<section class="settings"><nav class="settings-tabs" aria-label="Abas de configura\xE7\xF5es"><button data-settings-tab="import" aria-current="' + (settingsTab === "import") + '">Importa\xE7\xE3o de planilha</button><button data-settings-tab="backup" aria-current="' + (settingsTab === "backup") + '">Dados e backup</button><button data-settings-tab="appearance" aria-current="' + (settingsTab === "appearance") + '">Apar\xEAncia</button></nav>' + (settingsTab === "import" ? importPanel : settingsTab === "backup" ? backupPanel : appearancePanel) + "</section>";
 }
@@ -21816,6 +21875,9 @@ el("content").addEventListener("click", (e) => {
     el("file").click();
   }
   if (button.id === "backup") exportBackup();
+  if (button.id === "loadCloudBackups") loadCloudBackups(button);
+  if (button.dataset.moreCloudBackups) loadCloudBackups(button, button.dataset.moreCloudBackups);
+  if (button.dataset.cloudBackup) downloadCloudBackup(button);
   if (button.id === "downloadSheet" || button.id === "shareSheet") exportSheet(button.id === "shareSheet");
 });
 el("content").onclick = (e) => {
@@ -22022,13 +22084,76 @@ async function exportSheet(share) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1e3);
 }
-function exportBackup() {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+function downloadBackup(snapshot, filename) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download = "controle-financeiro-backup.json";
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1e3);
+}
+function exportBackup() {
+  downloadBackup(data, "controle-financeiro-backup.json");
+}
+async function loadCloudBackups(button, beforeId) {
+  const owner = activeUser?.id;
+  const status = el("cloudBackupStatus");
+  const list = el("cloudBackupList");
+  if (!owner || !status || !list) return;
+  if (!navigator.onLine) {
+    status.textContent = "Conecte-se \xE0 internet para consultar os backups.";
+    return;
+  }
+  button.disabled = true;
+  status.textContent = "Carregando backups\u2026";
+  try {
+    const pageSize = 20;
+    let query = supabase.from("controle_financeiro_backups").select("id,revision,saved_at").eq("owner", owner).order("id", { ascending: false }).limit(pageSize + 1);
+    if (beforeId) query = query.lt("id", beforeId);
+    const { data: backups, error } = await query;
+    if (activeUser?.id !== owner || !list.isConnected) return;
+    if (error) throw error;
+    const dateFormat = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" });
+    const visible = backups.slice(0, pageSize);
+    const rows = visible.map((backup) => {
+      const date = dateFormat.format(new Date(backup.saved_at));
+      return "<tr><td>" + esc(date) + "</td><td>" + esc(backup.revision) + '</td><td><button type="button" data-cloud-backup="' + esc(backup.id) + '" aria-label="Baixar backup de ' + esc(date) + ", revis\xE3o " + esc(backup.revision) + '">Baixar JSON</button></td></tr>';
+    }).join("");
+    if (!beforeId) list.innerHTML = '<div class="table-wrap" ' + (visible.length ? "" : "hidden") + '><table><thead><tr><th scope="col">Data e hora</th><th scope="col">Revis\xE3o</th><th scope="col">Backup</th></tr></thead><tbody></tbody></table></div>';
+    list.querySelector("tbody").insertAdjacentHTML("beforeend", rows);
+    if (beforeId) button.remove();
+    if (backups.length > pageSize) {
+      list.insertAdjacentHTML("beforeend", '<button type="button" data-more-cloud-backups="' + esc(visible.at(-1).id) + '">Ver backups mais antigos</button>');
+    }
+    status.textContent = list.querySelector("tbody").rows.length ? "" : "Ainda n\xE3o h\xE1 vers\xF5es salvas para esta conta.";
+    if (beforeId && visible.length) list.querySelector('[data-cloud-backup="' + visible[0].id + '"]').focus();
+  } catch {
+    status.textContent = "N\xE3o foi poss\xEDvel carregar o hist\xF3rico. Tente novamente.";
+  } finally {
+    button.disabled = false;
+  }
+}
+async function downloadCloudBackup(button) {
+  const owner = activeUser?.id;
+  const status = el("cloudBackupStatus");
+  if (!owner || !status) return;
+  if (!navigator.onLine) {
+    status.textContent = "Conecte-se \xE0 internet para baixar o backup.";
+    return;
+  }
+  button.disabled = true;
+  status.textContent = "Preparando o backup\u2026";
+  try {
+    const { data: backup, error } = await supabase.from("controle_financeiro_backups").select("state").eq("owner", owner).eq("id", button.dataset.cloudBackup).maybeSingle();
+    if (activeUser?.id !== owner || !status.isConnected) return;
+    if (error || !backup) throw error || Error("Backup indispon\xEDvel");
+    downloadBackup(validateBackup(backup.state), "controle-financeiro-backup-" + button.dataset.cloudBackup + ".json");
+    status.textContent = "Backup baixado.";
+  } catch {
+    status.textContent = "N\xE3o foi poss\xEDvel baixar este backup. Tente novamente.";
+  } finally {
+    button.disabled = false;
+  }
 }
 el("authModeToggle").onclick = () => setAuthMode(authMode === "signup" ? "signin" : "signup");
 el("forgotPassword").onclick = () => setAuthMode("resetRequest");
@@ -22122,7 +22247,8 @@ el("signOut").onclick = async () => {
 };
 window.addEventListener("online", () => {
   updateOfflineNotice();
-  if (activeUser && hasPendingCloudSync()) writeCloudState();
+  if (activeUser && syncConflict) showSyncConflict();
+  else if (activeUser && syncPending) writeCloudState();
 });
 window.addEventListener("offline", updateOfflineNotice);
 window.addEventListener("beforeinstallprompt", (event) => {
