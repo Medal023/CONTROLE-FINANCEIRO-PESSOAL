@@ -24,6 +24,7 @@
 .general-notes textarea{min-height:320px}
 
 .move-debt{display:block;margin-top:8px;padding:5px 9px;border:1px solid #c8d7fb;border-radius:8px;background:#f1f5ff;color:#245de1;font:inherit;font-size:.83rem;cursor:pointer}.move-debt:hover{background:#e3ebff}.debt-description{padding:0 18px;color:#52678d}.debt-table{min-width:760px}.debt-table td strong{display:block}.debt-table td .hint{display:block;margin-top:4px}.debt-table td .installment{display:block}.debt-table td:last-child button{white-space:nowrap}
+.debt-bulk{border-top:1px solid var(--line);border-bottom:1px solid var(--line);display:grid;gap:10px}.debt-bulk-grid{display:flex;align-items:end;gap:12px;flex-wrap:wrap}.debt-bulk-grid label{min-width:160px}.debt-bulk-grid input,.debt-bulk-grid select{width:100%}.debt-bulk-actions button:disabled{opacity:.55;cursor:not-allowed}.danger-button{color:#a72445;border-color:#e0a8b4}.debt-select-cell{width:44px;text-align:center}.debt-select-cell input{width:18px;height:18px;vertical-align:middle;accent-color:#245de1}
 
 :root[data-theme="dark"]{color-scheme:dark;color:#e7edf8;background:#111827;--blue:#6c93ff;--line:#344158;--muted:#a5b2c8}
 :root[data-theme="dark"] body{background:#111827}
@@ -43,6 +44,8 @@
 :root[data-theme="dark"] .next{background:#30394a;color:#d2daea}
 :root[data-theme="dark"] .pending{background:#4b3c24;color:#ffe1a0}
 :root[data-theme="dark"] .other{background:#303b59;color:#cbd6ff}
+:root[data-theme="dark"] .danger-button{color:#ffb5c1;border-color:#9d5262}
+:root[data-theme="dark"] .debt-select-cell input{accent-color:#6c93ff}
 :root[data-theme="dark"] .installment{background:#293c5b;color:#cbd9ff}
 :root[data-theme="dark"] .move-debt{background:#202e49;color:#a9c0ff;border-color:#40577e}
 :root[data-theme="dark"] .debt-description{color:#a5b2c8}
@@ -51,3 +54,8 @@
 :root[data-theme="dark"] .auth-links button{background:transparent;border:0;color:#a9c0ff}
 :root[data-theme="dark"] dialog::backdrop{background:#050914b8}
 :root[data-theme="dark"] hr{border-color:#344158}
+.offline-notice{position:sticky;top:0;z-index:5;margin:0;padding:11px max(5vw,20px);background:#fff0cf;color:#664300;border-bottom:1px solid #e7c975;font-size:14px;font-weight:700}
+.offline-notice[hidden]{display:none}
+header .tools{align-items:center}
+@media(max-width:520px){header .tools{width:100%;justify-content:space-between}}
+:root[data-theme="dark"] .offline-notice{background:#493b27;color:#ffe1a0;border-color:#705a31}

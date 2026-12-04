@@ -11,11 +11,19 @@ let data={...fallback,records:{},debts:[]};
 let activeUser=null, syncRevision=0, syncTimer=null, pendingLocalData=null, authMode='signin', loadingUserId=null;
 const supabase=createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY,{auth:{autoRefreshToken:true,persistSession:true,detectSessionInUrl:true}});
 let view='month', settingsTab='import', year='2026', month='0', editing=null, filter='', importMode='spreadsheet';
+const selectedDebtIds=new Set();
+let debtTargetYear=year,debtTargetMonth=month,debtTargetTouched=false;
 const themeStorage='controle-financeiro-tema-v1';
 let theme='light';
 try{theme=localStorage.getItem(themeStorage)==='dark'?'dark':'light'}catch{}
 function applyTheme(){document.documentElement.dataset.theme=theme}
 applyTheme();
+let deferredInstallPrompt=null;
+function updateOfflineNotice(){
+  const offline=!navigator.onLine;
+  el('offlineNotice').hidden=!offline;
+  if(offline&&activeUser)el('syncStatus').textContent='Offline · dados neste aparelho';
+}
 const currency=new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'});
 const fmt=amount=>currency.format(amount);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -62,6 +70,7 @@ function showApp(){
   el('accountBar').hidden=false;
   el('userEmail').textContent=activeUser.email||'';
   render();
+  updateOfflineNotice();
 }
 
 function setAuthMode(mode){
@@ -95,8 +104,18 @@ function localDataFor(key){
   }catch{return null}
 }
 
+function hasPendingCloudSync(){
+  try{return Boolean(storage&&localStorage.getItem(storage+':pending')==='1')}catch{return false}
+}
+
+function markPendingCloudSync(pending){
+  try{if(storage){if(pending)localStorage.setItem(storage+':pending','1');else localStorage.removeItem(storage+':pending')}}catch{}
+}
+
 function scheduleCloudSync(){
   if(!activeUser)return;
+  markPendingCloudSync(true);
+  if(!navigator.onLine){el('syncStatus').textContent='Offline · dados salvos neste aparelho';return}
   clearTimeout(syncTimer);
   el('syncStatus').textContent='Salvando na sua conta…';
   syncTimer=setTimeout(()=>{writeCloudState()},600);
@@ -105,6 +124,7 @@ function scheduleCloudSync(){
 async function writeCloudState(){
   clearTimeout(syncTimer);
   if(!activeUser)return;
+  if(!navigator.onLine){el('syncStatus').textContent='Offline · dados salvos neste aparelho';return}
   const owner=activeUser.id;
   const nextRevision=syncRevision+1;
   const snapshot=JSON.parse(JSON.stringify(data));
@@ -121,6 +141,8 @@ async function writeCloudState(){
     return;
   }
   syncRevision=nextRevision;
+  try{localStorage.setItem(storage+':revision',String(syncRevision))}catch{}
+  markPendingCloudSync(false);
   el('syncStatus').textContent='Sincronizado';
   el('syncStatus').classList.remove('sync-error');
 }
@@ -143,12 +165,32 @@ async function loadAccount(session){
   const {data:row,error}=await supabase.from('controle_financeiro_ledgers').select('state,revision').eq('owner',owner).maybeSingle();
   if(activeUser?.id!==owner)return;
   if(error){
+    const accountCache=localDataFor(storage);
+    if(accountCache){
+      data=accountCache;
+      try{syncRevision=Number(localStorage.getItem(storage+':revision'))||0}catch{syncRevision=0}
+      pendingLocalData=null;
+      el('localImportPrompt').hidden=true;
+      showApp();
+      el('syncStatus').textContent=navigator.onLine?'Cópia local carregada · aguardando sincronização':'Offline · dados neste aparelho';
+      return;
+    }
     activeUser=null;
-    setAuthMessage('Não consegui carregar os dados da conta. Verifique a conexão e tente entrar novamente.',true);
+    setAuthMessage(navigator.onLine?'Não consegui carregar os dados da conta. Verifique a conexão e tente entrar novamente.':'Este aparelho ainda não tem uma cópia dos dados. Conecte-se à internet e entre novamente.',true);
     showAuth();
     return;
   }
   if(row){
+    const accountCache=localDataFor(storage);
+    if(hasPendingCloudSync()&&accountCache){
+      data=accountCache;
+      try{syncRevision=Number(localStorage.getItem(storage+':revision'))||0}catch{syncRevision=0}
+      pendingLocalData=null;
+      el('localImportPrompt').hidden=true;
+      showApp();
+      await writeCloudState();
+      return;
+    }
     try{data=validateBackup(row.state)}
     catch{
       activeUser=null;
@@ -158,17 +200,20 @@ async function loadAccount(session){
     }
     syncRevision=Number(row.revision)||1;
     localStorage.setItem(storage,JSON.stringify(data));
+    try{localStorage.setItem(storage+':revision',String(syncRevision))}catch{}
+    markPendingCloudSync(false);
     pendingLocalData=null;
     el('localImportPrompt').hidden=true;
     showApp();
     el('syncStatus').textContent='Sincronizado';
     return;
   }
-  syncRevision=0;
+  try{syncRevision=Number(localStorage.getItem(storage+':revision'))||0}catch{syncRevision=0}
   const accountCache=localDataFor(storage);
   if(accountCache&&hasRecords(accountCache)){
     data=accountCache;
     showApp();
+    markPendingCloudSync(true);
     await writeCloudState();
     return;
   }
@@ -190,6 +235,7 @@ async function loadAccount(session){
   pendingLocalData=null;
   data={...fallback,records:{}};
   showApp();
+  markPendingCloudSync(true);
   await writeCloudState();
 }
 
@@ -229,6 +275,11 @@ function render(){
   el('cards').hidden=view==='notes'||view==='settings'||view==='debts';
   el('cards').innerHTML=view==='notes'||view==='settings'||view==='debts'?'':[['Total de débitos',fmt(s.total)],['Salário / receita',p.income===null?'—':fmt(s.income)],['Saldo líquido',fmt(s.balance)],['Ticket / benefício',p.ticket===null?(p.ticketText||'—'):fmt(p.ticket)]].map(([label,value],i)=>'<div class="metric"><span>'+label+'</span><strong class="'+(i===2&&s.balance<0?'negative':'')+'">'+esc(value)+'</strong></div>').join('');
   el('content').innerHTML=view==='month'?renderMonth(p,s):view==='dash'?renderDashboard(p):view==='debts'?renderDebts():view==='notes'?renderNotes():renderSettings();
+  if(view==='debts'){
+    const selectAll=el('content').querySelector('[data-select-all-debts]');
+    const debtCount=(data.debts||[]).length;
+    if(selectAll){const selectedCount=(data.debts||[]).filter(item=>selectedDebtIds.has(item.id)).length;selectAll.checked=debtCount>0&&selectedCount===debtCount;selectAll.indeterminate=selectedCount>0&&selectedCount<debtCount}
+  }
 }
 const installmentLabel=item=>item?.installment?(item.installment.type==='recurrence'?'Pagamento recorrente ':'Parcela ')+item.installment.number+'/'+item.installment.count:'';
 
@@ -254,9 +305,14 @@ function renderNotes(){
 }
 function renderDebts(){
   const debts=data.debts||[];
+  if(!debtTargetTouched){debtTargetYear=year;debtTargetMonth=month}
+  for(const id of [...selectedDebtIds])if(!debts.some(item=>item.id===id))selectedDebtIds.delete(id);
+  const selectedCount=debts.filter(item=>selectedDebtIds.has(item.id)).length;
   const total=debts.reduce((sum,item)=>sum+(Number.isFinite(item.amount)?item.amount:0),0);
-  const rows=debts.map(item=>'<tr><td><strong>'+esc(item.name)+'</strong>'+(item.installment?'<span class="installment">'+installmentLabel(item)+'</span>':'')+(item.description?'<span class="hint">'+esc(item.description)+'</span>':'')+(item.note?'<span class="hint">Com anotação</span>':'')+'<span class="hint">Origem: '+esc(periodName(item.originPeriod))+'</span></td><td class="amount">'+esc(item.amount===null?(item.valueLabel||'—'):fmt(item.amount))+'</td><td><button type="button" data-edit-debt="'+esc(item.id)+'">Editar valor</button> <button type="button" data-return-debt="'+esc(item.id)+'">Voltar ao mês</button></td></tr>').join('');
-  return '<section class="panel"><div class="panel-head"><h2>Dívidas</h2><span>'+debts.length+' lançamento(s) · '+fmt(total)+'</span></div><p class="debt-description">Os lançamentos nesta aba ficam fora dos totais mensais. Você pode devolvê-los ao mês de origem a qualquer momento.</p><div class="table-wrap"><table class="debt-table"><thead><tr><th>DÍVIDA</th><th class="amount">VALOR</th><th>AÇÃO</th></tr></thead><tbody>'+(rows||'<tr><td colspan="3" class="empty">Nenhuma dívida movida para esta aba.</td></tr>')+'</tbody></table></div></section>';
+  const rows=debts.map(item=>'<tr><td class="debt-select-cell"><input type="checkbox" data-debt-select="'+esc(item.id)+'" aria-label="Selecionar '+esc(item.name)+'" '+(selectedDebtIds.has(item.id)?'checked':'')+'></td><td><strong>'+esc(item.name)+'</strong>'+(item.installment?'<span class="installment">'+installmentLabel(item)+'</span>':'')+(item.description?'<span class="hint">'+esc(item.description)+'</span>':'')+(item.note?'<span class="hint">Com anotação</span>':'')+'<span class="hint">Origem: '+esc(periodName(item.originPeriod))+'</span></td><td class="amount">'+esc(item.amount===null?(item.valueLabel||'—'):fmt(item.amount))+'</td><td><button type="button" data-edit-debt="'+esc(item.id)+'">Editar valor</button> <button type="button" data-return-debt="'+esc(item.id)+'">Voltar à origem</button></td></tr>').join('');
+  const monthsSelect='<select id="debtTargetMonth" aria-label="Mês de destino">'+months.map((name,index)=>'<option value="'+index+'" '+(String(index)===String(debtTargetMonth)?'selected':'')+'>'+esc(name)+'</option>').join('')+'</select>';
+  const bulk='<div class="debt-bulk pad"><div class="debt-bulk-grid"><label for="debtTargetMonth">Mês de destino'+monthsSelect+'</label><label for="debtTargetYear">Ano de destino<input id="debtTargetYear" type="number" min="1900" max="9999" step="1" value="'+esc(debtTargetYear)+'"></label></div><p>'+selectedCount+' lançamento(s) selecionado(s). Escolha o mês e o ano para devolver os itens.</p><div class="tools debt-bulk-actions"><button type="button" class="primary" data-bulk-debt-action="return" '+(selectedCount?'':'disabled')+'>Devolver selecionadas</button><button type="button" class="danger-button" data-bulk-debt-action="delete" '+(selectedCount?'':'disabled')+'>Excluir selecionadas</button></div></div>';
+  return '<section class="panel"><div class="panel-head"><h2>Dívidas</h2><span>'+debts.length+' lançamento(s) · '+fmt(total)+'</span></div><p class="debt-description">Os lançamentos nesta aba ficam fora dos totais mensais. Selecione vários para devolver a um mês escolhido ou excluir.</p>'+bulk+'<div class="table-wrap"><table class="debt-table"><thead><tr><th class="debt-select-cell"><input type="checkbox" data-select-all-debts aria-label="Selecionar todas as dívidas"></th><th>DÍVIDA</th><th class="amount">VALOR</th><th>AÇÃO</th></tr></thead><tbody>'+(rows||'<tr><td colspan="4" class="empty">Nenhuma dívida movida para esta aba.</td></tr>')+'</tbody></table></div></section>';
 }
 const periodName=key=>{const [y]=String(key||'').split('-');return monthLabel(String(key).slice(5))+' de '+y};
 function moveToDebts(id){
@@ -280,6 +336,30 @@ function returnDebtToMonth(id){
   const targetYear=period.slice(0,4),targetMonth=period.slice(5);
   year=targetYear;month=targetMonth;view='month';filter='';
   save();el('message').textContent='Débito devolvido ao mês de origem.';render();
+}
+function returnSelectedDebtsToPeriod(){
+  const ids=new Set(selectedDebtIds);
+  if(!ids.size)return;
+  const destinationYear=String(debtTargetYear);
+  if(!/^\d{4}$/.test(destinationYear)||Number(destinationYear)<1900||Number(destinationYear)>9999){el('message').textContent='Informe um ano válido entre 1900 e 9999.';return}
+  const destinationMonth=String(Number(debtTargetMonth));
+  const period=destinationYear+'-'+destinationMonth;
+  const returning=(data.debts||[]).filter(item=>ids.has(item.id));
+  if(!returning.length)return;
+  const target=data.records[period]??=empty();
+  data.debts=data.debts.filter(item=>!ids.has(item.id));
+  for(const debt of returning){const {originPeriod,movedAt,...item}=debt;target.items.push(item)}
+  selectedDebtIds.clear();year=destinationYear;month=destinationMonth;view='month';filter='';
+  save();el('message').textContent=returning.length+' lançamento(s) devolvido(s) para '+periodName(period)+'.';render();
+}
+function deleteSelectedDebts(){
+  const ids=new Set(selectedDebtIds);
+  if(!ids.size)return;
+  const count=(data.debts||[]).filter(item=>ids.has(item.id)).length;
+  if(!count||!confirm('Excluir permanentemente '+count+' lançamento(s) selecionado(s)?'))return;
+  data.debts=data.debts.filter(item=>!ids.has(item.id));
+  selectedDebtIds.clear();
+  save();el('message').textContent=count+' lançamento(s) excluído(s).';render();
 }
 function renderSettings(){
   const info=data.importInfo;
@@ -417,6 +497,8 @@ el('content').addEventListener('click',e=>{
 el('content').onclick=e=>{
   const button=e.target.closest('button');
   if(!button)return;
+  if(button.dataset.bulkDebtAction==='return'){returnSelectedDebtsToPeriod();return}
+  if(button.dataset.bulkDebtAction==='delete'){deleteSelectedDebts();return}
   if(button.id==='add') edit(null);
   if(button.dataset.edit) edit(button.dataset.edit);
   if(button.dataset.moveDebt) moveToDebts(button.dataset.moveDebt);
@@ -445,6 +527,21 @@ el('content').oninput=e=>{
 };
 el('content').onchange=e=>{
   const t=e.target;
+  if(t.matches('[data-select-all-debts]')){
+    if(t.checked)for(const item of data.debts||[])selectedDebtIds.add(item.id);
+    else selectedDebtIds.clear();
+    render();return;
+  }
+  if(t.matches('[data-debt-select]')){
+    if(t.checked)selectedDebtIds.add(t.dataset.debtSelect);
+    else selectedDebtIds.delete(t.dataset.debtSelect);
+    render();return;
+  }
+  if(t.id==='debtTargetMonth'){debtTargetMonth=t.value;debtTargetTouched=true;return}
+  if(t.id==='debtTargetYear'){
+    if(!t.validity.valid||!/^\d{4}$/.test(t.value)){el('message').textContent='Informe um ano válido entre 1900 e 9999.';t.value=debtTargetYear;return}
+    debtTargetYear=t.value;debtTargetTouched=true;return;
+  }
   if(t.id==='themeChoice'){
     theme=t.value==='dark'?'dark':'light';
     try{localStorage.setItem(themeStorage,theme)}catch{}
@@ -605,6 +702,7 @@ el('migrateLocal').onclick=async()=>{
   data=pendingLocalData;
   pendingLocalData=null;
   localStorage.setItem(storage,JSON.stringify(data));
+  markPendingCloudSync(true);
   el('localImportPrompt').hidden=true;
   showApp();
   await writeCloudState();
@@ -616,6 +714,7 @@ el('startEmpty').onclick=async()=>{
   pendingLocalData=null;
   el('localImportPrompt').hidden=true;
   localStorage.setItem(storage,JSON.stringify(data));
+  markPendingCloudSync(true);
   showApp();
   await writeCloudState();
 };
@@ -626,6 +725,28 @@ el('signOut').onclick=async()=>{
   const {error}=await supabase.auth.signOut();
   if(error){el('syncStatus').textContent='Não foi possível sair. Tente novamente.';return}
 };
+
+window.addEventListener('online',()=>{
+  updateOfflineNotice();
+  if(activeUser&&hasPendingCloudSync())writeCloudState();
+});
+window.addEventListener('offline',updateOfflineNotice);
+window.addEventListener('beforeinstallprompt',event=>{
+  event.preventDefault();
+  deferredInstallPrompt=event;
+  el('installApp').hidden=false;
+});
+el('installApp').onclick=async()=>{
+  if(!deferredInstallPrompt)return;
+  deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt=null;
+  el('installApp').hidden=true;
+};
+window.addEventListener('appinstalled',()=>{
+  deferredInstallPrompt=null;
+  el('installApp').hidden=true;
+});
 
 supabase.auth.onAuthStateChange((event,session)=>{
   if(event==='PASSWORD_RECOVERY'){
@@ -638,6 +759,8 @@ supabase.auth.onAuthStateChange((event,session)=>{
 });
 
 async function initialize(){
+  updateOfflineNotice();
+  if('serviceWorker' in navigator)navigator.serviceWorker.register('./service-worker.js').catch(()=>{});
   setAuthMode('signin');
   showAuth();
   if(new URLSearchParams(window.location.hash.slice(1)).get('type')==='recovery'){

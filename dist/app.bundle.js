@@ -170,6 +170,28 @@ function allocateInstallments(year2, month2, total, count) {
     };
   });
 }
+function allocateRecurringPayments(year2, month2, amount, count) {
+  if (!Number.isInteger(count) || count < 2 || count > maxInstallments) {
+    throw new Error("Informe de 2 a " + maxInstallments + " pagamentos recorrentes.");
+  }
+  const cents = Math.round(amount * 100);
+  if (!Number.isSafeInteger(cents) || cents < 1) {
+    throw new Error("Informe um valor de pelo menos R$ 0,01 por pagamento.");
+  }
+  const start = Number(month2.split("-")[0]);
+  if (Number(year2) + Math.floor((start + count - 1) / 12) > 9999) {
+    throw new Error("Os pagamentos ultrapassam o \xFAltimo ano dispon\xEDvel.");
+  }
+  return Array.from({ length: count }, (_, index) => {
+    const offset = start + index;
+    return {
+      year: String(Number(year2) + Math.floor(offset / 12)),
+      month: index === 0 ? month2 : String(offset % 12),
+      amount: cents / 100,
+      installment: { number: index + 1, count, type: "recurrence" }
+    };
+  });
+}
 
 // node_modules/@supabase/supabase-js/dist/tracingRegistry.mjs
 var EXTRACTOR_KEY = Symbol.for("@supabase/supabase-js.traceContextExtractor");
@@ -21215,6 +21237,26 @@ var month = "0";
 var editing = null;
 var filter = "";
 var importMode = "spreadsheet";
+var selectedDebtIds = /* @__PURE__ */ new Set();
+var debtTargetYear = year;
+var debtTargetMonth = month;
+var debtTargetTouched = false;
+var themeStorage = "controle-financeiro-tema-v1";
+var theme = "light";
+try {
+  theme = localStorage.getItem(themeStorage) === "dark" ? "dark" : "light";
+} catch {
+}
+function applyTheme() {
+  document.documentElement.dataset.theme = theme;
+}
+applyTheme();
+var deferredInstallPrompt = null;
+function updateOfflineNotice() {
+  const offline = !navigator.onLine;
+  el("offlineNotice").hidden = !offline;
+  if (offline && activeUser) el("syncStatus").textContent = "Offline \xB7 dados neste aparelho";
+}
 var currency = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 var fmt = (amount) => currency.format(amount);
 var esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -21224,7 +21266,8 @@ var get2 = (key = periodKey()) => data.records[key] || empty();
 var put2 = () => data.records[periodKey()] ??= empty();
 var round = (value) => Math.round(value * 100) / 100;
 var stats = (p) => {
-  const total = p.items.reduce((sum, item) => sum + Math.round((item.amount ?? 0) * 100), 0) / 100;
+  const countedItems = p.items.filter((item) => !excludedFromMonthlyTotal.has(statusKey(item.status)));
+  const total = countedItems.reduce((sum, item) => sum + Math.round((item.amount ?? 0) * 100), 0) / 100;
   return { total, income: p.income ?? 0, balance: round((p.income ?? 0) - total), ticket: p.ticket };
 };
 function save() {
@@ -21237,6 +21280,7 @@ function save() {
 }
 var defaultStatuses = ["Pago", "Falta pagar", "Pr\xF3ximo m\xEAs", "Pago no cr\xE9dito", "Pago por Amanda", "Acordo", "Valor m\xEDnimo", "Custo zero", "Cancelado"];
 var statusKey = (value) => String(value ?? "").normalize("NFD").replace(/[\u0300-\u036f.]/g, "").trim().toLowerCase();
+var excludedFromMonthlyTotal = /* @__PURE__ */ new Set(["proximo mes", "pago no credito", "pago por amanda"]);
 var statuses = (extra) => [...new Map([...defaultStatuses, ...extra].map((s) => [statusKey(s), s])).values()];
 var options = (values, active) => values.map((s) => "<option" + (statusKey(s) === statusKey(active) ? " selected" : "") + ">" + esc(s) + "</option>").join("");
 var color = (s) => statusKey(s).startsWith("pago") ? "paid" : statusKey(s) === "proximo mes" ? "next" : statusKey(s) === "falta pagar" ? "pending" : "other";
@@ -21259,6 +21303,7 @@ function showApp() {
   el("accountBar").hidden = false;
   el("userEmail").textContent = activeUser.email || "";
   render();
+  updateOfflineNotice();
 }
 function setAuthMode(mode) {
   authMode = mode;
@@ -21290,8 +21335,29 @@ function localDataFor(key) {
     return null;
   }
 }
+function hasPendingCloudSync() {
+  try {
+    return Boolean(storage && localStorage.getItem(storage + ":pending") === "1");
+  } catch {
+    return false;
+  }
+}
+function markPendingCloudSync(pending) {
+  try {
+    if (storage) {
+      if (pending) localStorage.setItem(storage + ":pending", "1");
+      else localStorage.removeItem(storage + ":pending");
+    }
+  } catch {
+  }
+}
 function scheduleCloudSync() {
   if (!activeUser) return;
+  markPendingCloudSync(true);
+  if (!navigator.onLine) {
+    el("syncStatus").textContent = "Offline \xB7 dados salvos neste aparelho";
+    return;
+  }
   clearTimeout(syncTimer);
   el("syncStatus").textContent = "Salvando na sua conta\u2026";
   syncTimer = setTimeout(() => {
@@ -21301,6 +21367,10 @@ function scheduleCloudSync() {
 async function writeCloudState() {
   clearTimeout(syncTimer);
   if (!activeUser) return;
+  if (!navigator.onLine) {
+    el("syncStatus").textContent = "Offline \xB7 dados salvos neste aparelho";
+    return;
+  }
   const owner = activeUser.id;
   const nextRevision = syncRevision + 1;
   const snapshot = JSON.parse(JSON.stringify(data));
@@ -21317,6 +21387,11 @@ async function writeCloudState() {
     return;
   }
   syncRevision = nextRevision;
+  try {
+    localStorage.setItem(storage + ":revision", String(syncRevision));
+  } catch {
+  }
+  markPendingCloudSync(false);
   el("syncStatus").textContent = "Sincronizado";
   el("syncStatus").classList.remove("sync-error");
 }
@@ -21337,12 +21412,40 @@ async function loadAccount(session) {
   const { data: row, error } = await supabase.from("controle_financeiro_ledgers").select("state,revision").eq("owner", owner).maybeSingle();
   if (activeUser?.id !== owner) return;
   if (error) {
+    const accountCache2 = localDataFor(storage);
+    if (accountCache2) {
+      data = accountCache2;
+      try {
+        syncRevision = Number(localStorage.getItem(storage + ":revision")) || 0;
+      } catch {
+        syncRevision = 0;
+      }
+      pendingLocalData = null;
+      el("localImportPrompt").hidden = true;
+      showApp();
+      el("syncStatus").textContent = navigator.onLine ? "C\xF3pia local carregada \xB7 aguardando sincroniza\xE7\xE3o" : "Offline \xB7 dados neste aparelho";
+      return;
+    }
     activeUser = null;
-    setAuthMessage("N\xE3o consegui carregar os dados da conta. Verifique a conex\xE3o e tente entrar novamente.", true);
+    setAuthMessage(navigator.onLine ? "N\xE3o consegui carregar os dados da conta. Verifique a conex\xE3o e tente entrar novamente." : "Este aparelho ainda n\xE3o tem uma c\xF3pia dos dados. Conecte-se \xE0 internet e entre novamente.", true);
     showAuth();
     return;
   }
   if (row) {
+    const accountCache2 = localDataFor(storage);
+    if (hasPendingCloudSync() && accountCache2) {
+      data = accountCache2;
+      try {
+        syncRevision = Number(localStorage.getItem(storage + ":revision")) || 0;
+      } catch {
+        syncRevision = 0;
+      }
+      pendingLocalData = null;
+      el("localImportPrompt").hidden = true;
+      showApp();
+      await writeCloudState();
+      return;
+    }
     try {
       data = validateBackup(row.state);
     } catch {
@@ -21353,17 +21456,27 @@ async function loadAccount(session) {
     }
     syncRevision = Number(row.revision) || 1;
     localStorage.setItem(storage, JSON.stringify(data));
+    try {
+      localStorage.setItem(storage + ":revision", String(syncRevision));
+    } catch {
+    }
+    markPendingCloudSync(false);
     pendingLocalData = null;
     el("localImportPrompt").hidden = true;
     showApp();
     el("syncStatus").textContent = "Sincronizado";
     return;
   }
-  syncRevision = 0;
+  try {
+    syncRevision = Number(localStorage.getItem(storage + ":revision")) || 0;
+  } catch {
+    syncRevision = 0;
+  }
   const accountCache = localDataFor(storage);
   if (accountCache && hasRecords(accountCache)) {
     data = accountCache;
     showApp();
+    markPendingCloudSync(true);
     await writeCloudState();
     return;
   }
@@ -21385,6 +21498,7 @@ async function loadAccount(session) {
   pendingLocalData = null;
   data = { ...fallback, records: {} };
   showApp();
+  markPendingCloudSync(true);
   await writeCloudState();
 }
 async function handleAuthState(session) {
@@ -21421,12 +21535,21 @@ function render() {
   document.querySelectorAll("nav button").forEach((b) => b.setAttribute("aria-current", String(b.dataset.view === view)));
   const p = get2(), s = stats(p);
   el("title").textContent = view === "dash" ? "Dashboard financeiro" : view === "debts" ? "D\xEDvidas" : view === "notes" ? "Bloco de anota\xE7\xF5es" : view === "settings" ? "Configura\xE7\xF5es" : monthLabel(month) + " de " + year;
-  el("subtitle").textContent = view === "dash" ? "Comparativo anual e detalhamento do m\xEAs selecionado." : view === "debts" ? "D\xEDvidas movidas do controle mensal, com op\xE7\xE3o de retorno ao m\xEAs de origem." : view === "notes" ? "Anota\xE7\xF5es gerais do controle financeiro." : view === "settings" ? "Importe a planilha e organize os dados do painel." : "Contas, valores e situa\xE7\xE3o de pagamento do m\xEAs.";
+  el("subtitle").textContent = view === "dash" ? "Comparativo anual e detalhamento do m\xEAs selecionado." : view === "debts" ? "D\xEDvidas movidas do controle mensal, com op\xE7\xE3o de retorno ao m\xEAs de origem." : view === "notes" ? "Anota\xE7\xF5es gerais do controle financeiro." : view === "settings" ? "Gerencie importa\xE7\xF5es, backups e a apar\xEAncia do painel." : "Contas, valores e situa\xE7\xE3o de pagamento do m\xEAs.";
   el("cards").hidden = view === "notes" || view === "settings" || view === "debts";
   el("cards").innerHTML = view === "notes" || view === "settings" || view === "debts" ? "" : [["Total de d\xE9bitos", fmt(s.total)], ["Sal\xE1rio / receita", p.income === null ? "\u2014" : fmt(s.income)], ["Saldo l\xEDquido", fmt(s.balance)], ["Ticket / benef\xEDcio", p.ticket === null ? p.ticketText || "\u2014" : fmt(p.ticket)]].map(([label, value], i) => '<div class="metric"><span>' + label + '</span><strong class="' + (i === 2 && s.balance < 0 ? "negative" : "") + '">' + esc(value) + "</strong></div>").join("");
   el("content").innerHTML = view === "month" ? renderMonth(p, s) : view === "dash" ? renderDashboard(p) : view === "debts" ? renderDebts() : view === "notes" ? renderNotes() : renderSettings();
+  if (view === "debts") {
+    const selectAll = el("content").querySelector("[data-select-all-debts]");
+    const debtCount = (data.debts || []).length;
+    if (selectAll) {
+      const selectedCount = (data.debts || []).filter((item) => selectedDebtIds.has(item.id)).length;
+      selectAll.checked = debtCount > 0 && selectedCount === debtCount;
+      selectAll.indeterminate = selectedCount > 0 && selectedCount < debtCount;
+    }
+  }
 }
-var installmentLabel = (item) => item?.installment ? "Parcela " + item.installment.number + "/" + item.installment.count : "";
+var installmentLabel = (item) => item?.installment ? (item.installment.type === "recurrence" ? "Pagamento recorrente " : "Parcela ") + item.installment.number + "/" + item.installment.count : "";
 function table(p, s, editable) {
   const rows = p.items.filter((item) => !editable || !filter || statusKey(item.status) === statusKey(filter));
   const list = rows.map((item) => '<tr><td><button class="entry" data-edit="' + esc(item.id) + '">' + esc(item.name) + "</button>" + (item.installment ? '<span class="installment">' + installmentLabel(item) + "</span>" : "") + (item.description ? '<span class="hint">' + esc(item.description) + "</span>" : "") + (item.note ? '<span class="hint">Com anota\xE7\xE3o</span>' : "") + (editable ? '<button type="button" class="move-debt" data-move-debt="' + esc(item.id) + '">Mover para D\xEDvidas</button>' : "") + '</td><td class="amount">' + esc(item.amount === null ? item.valueLabel || "\u2014" : fmt(item.amount)) + "</td><td>" + (editable ? '<select aria-label="Controle de ' + esc(item.name) + '" data-status="' + esc(item.id) + '" class="status ' + color(item.status) + '">' + options(statuses([item.status]), item.status) + "</select>" : '<span class="status ' + color(item.status) + '">' + esc(item.status) + "</span>") + "</td></tr>").join("");
@@ -21449,13 +21572,21 @@ function renderNotes() {
 }
 function renderDebts() {
   const debts = data.debts || [];
+  if (!debtTargetTouched) {
+    debtTargetYear = year;
+    debtTargetMonth = month;
+  }
+  for (const id of [...selectedDebtIds]) if (!debts.some((item) => item.id === id)) selectedDebtIds.delete(id);
+  const selectedCount = debts.filter((item) => selectedDebtIds.has(item.id)).length;
   const total = debts.reduce((sum, item) => sum + (Number.isFinite(item.amount) ? item.amount : 0), 0);
-  const rows = debts.map((item) => "<tr><td><strong>" + esc(item.name) + "</strong>" + (item.installment ? '<span class="installment">' + installmentLabel(item) + "</span>" : "") + (item.description ? '<span class="hint">' + esc(item.description) + "</span>" : "") + (item.note ? '<span class="hint">Com anota\xE7\xE3o</span>' : "") + '<span class="hint">Origem: ' + esc(periodName(item.originPeriod)) + '</span></td><td class="amount">' + esc(item.amount === null ? item.valueLabel || "\u2014" : fmt(item.amount)) + '</td><td><select aria-label="Controle de ' + esc(item.name) + '" data-debt-status="' + esc(item.id) + '" class="status ' + color(item.status) + '">' + options(statuses([item.status]), item.status) + '</select></td><td><button type="button" data-return-debt="' + esc(item.id) + '">Voltar ao m\xEAs</button></td></tr>').join("");
-  return '<section class="panel"><div class="panel-head"><h2>D\xEDvidas</h2><span>' + debts.length + " lan\xE7amento(s) \xB7 " + fmt(total) + '</span></div><p class="debt-description">Os lan\xE7amentos nesta aba ficam fora dos totais mensais. Voc\xEA pode devolv\xEA-los ao m\xEAs de origem a qualquer momento.</p><div class="table-wrap"><table class="debt-table"><thead><tr><th>D\xCDVIDA</th><th class="amount">VALOR</th><th>CONTROLE</th><th>A\xC7\xC3O</th></tr></thead><tbody>' + (rows || '<tr><td colspan="4" class="empty">Nenhuma d\xEDvida movida para esta aba.</td></tr>') + "</tbody></table></div></section>";
+  const rows = debts.map((item) => '<tr><td class="debt-select-cell"><input type="checkbox" data-debt-select="' + esc(item.id) + '" aria-label="Selecionar ' + esc(item.name) + '" ' + (selectedDebtIds.has(item.id) ? "checked" : "") + "></td><td><strong>" + esc(item.name) + "</strong>" + (item.installment ? '<span class="installment">' + installmentLabel(item) + "</span>" : "") + (item.description ? '<span class="hint">' + esc(item.description) + "</span>" : "") + (item.note ? '<span class="hint">Com anota\xE7\xE3o</span>' : "") + '<span class="hint">Origem: ' + esc(periodName(item.originPeriod)) + '</span></td><td class="amount">' + esc(item.amount === null ? item.valueLabel || "\u2014" : fmt(item.amount)) + '</td><td><button type="button" data-edit-debt="' + esc(item.id) + '">Editar valor</button> <button type="button" data-return-debt="' + esc(item.id) + '">Voltar \xE0 origem</button></td></tr>').join("");
+  const monthsSelect = '<select id="debtTargetMonth" aria-label="M\xEAs de destino">' + months.map((name, index) => '<option value="' + index + '" ' + (String(index) === String(debtTargetMonth) ? "selected" : "") + ">" + esc(name) + "</option>").join("") + "</select>";
+  const bulk = '<div class="debt-bulk pad"><div class="debt-bulk-grid"><label for="debtTargetMonth">M\xEAs de destino' + monthsSelect + '</label><label for="debtTargetYear">Ano de destino<input id="debtTargetYear" type="number" min="1900" max="9999" step="1" value="' + esc(debtTargetYear) + '"></label></div><p>' + selectedCount + ' lan\xE7amento(s) selecionado(s). Escolha o m\xEAs e o ano para devolver os itens.</p><div class="tools debt-bulk-actions"><button type="button" class="primary" data-bulk-debt-action="return" ' + (selectedCount ? "" : "disabled") + '>Devolver selecionadas</button><button type="button" class="danger-button" data-bulk-debt-action="delete" ' + (selectedCount ? "" : "disabled") + ">Excluir selecionadas</button></div></div>";
+  return '<section class="panel"><div class="panel-head"><h2>D\xEDvidas</h2><span>' + debts.length + " lan\xE7amento(s) \xB7 " + fmt(total) + '</span></div><p class="debt-description">Os lan\xE7amentos nesta aba ficam fora dos totais mensais. Selecione v\xE1rios para devolver a um m\xEAs escolhido ou excluir.</p>' + bulk + '<div class="table-wrap"><table class="debt-table"><thead><tr><th class="debt-select-cell"><input type="checkbox" data-select-all-debts aria-label="Selecionar todas as d\xEDvidas"></th><th>D\xCDVIDA</th><th class="amount">VALOR</th><th>A\xC7\xC3O</th></tr></thead><tbody>' + (rows || '<tr><td colspan="4" class="empty">Nenhuma d\xEDvida movida para esta aba.</td></tr>') + "</tbody></table></div></section>";
 }
 var periodName = (key) => {
-  const [y, m] = String(key || "").split("-");
-  return (months[Number(m)] || "M\xEAs") + " de " + y;
+  const [y] = String(key || "").split("-");
+  return monthLabel(String(key).slice(5)) + " de " + y;
 };
 function moveToDebts(id) {
   const period = periodKey();
@@ -21477,7 +21608,7 @@ function returnDebtToMonth(id) {
   data.records[period] ??= empty();
   const { originPeriod, movedAt, ...item } = debt;
   data.records[period].items.push(item);
-  const [targetYear, targetMonth] = period.split("-");
+  const targetYear = period.slice(0, 4), targetMonth = period.slice(5);
   year = targetYear;
   month = targetMonth;
   view = "month";
@@ -21486,44 +21617,94 @@ function returnDebtToMonth(id) {
   el("message").textContent = "D\xE9bito devolvido ao m\xEAs de origem.";
   render();
 }
+function returnSelectedDebtsToPeriod() {
+  const ids = new Set(selectedDebtIds);
+  if (!ids.size) return;
+  const destinationYear = String(debtTargetYear);
+  if (!/^\d{4}$/.test(destinationYear) || Number(destinationYear) < 1900 || Number(destinationYear) > 9999) {
+    el("message").textContent = "Informe um ano v\xE1lido entre 1900 e 9999.";
+    return;
+  }
+  const destinationMonth = String(Number(debtTargetMonth));
+  const period = destinationYear + "-" + destinationMonth;
+  const returning = (data.debts || []).filter((item) => ids.has(item.id));
+  if (!returning.length) return;
+  const target = data.records[period] ??= empty();
+  data.debts = data.debts.filter((item) => !ids.has(item.id));
+  for (const debt of returning) {
+    const { originPeriod, movedAt, ...item } = debt;
+    target.items.push(item);
+  }
+  selectedDebtIds.clear();
+  year = destinationYear;
+  month = destinationMonth;
+  view = "month";
+  filter = "";
+  save();
+  el("message").textContent = returning.length + " lan\xE7amento(s) devolvido(s) para " + periodName(period) + ".";
+  render();
+}
+function deleteSelectedDebts() {
+  const ids = new Set(selectedDebtIds);
+  if (!ids.size) return;
+  const count = (data.debts || []).filter((item) => ids.has(item.id)).length;
+  if (!count || !confirm("Excluir permanentemente " + count + " lan\xE7amento(s) selecionado(s)?")) return;
+  data.debts = data.debts.filter((item) => !ids.has(item.id));
+  selectedDebtIds.clear();
+  save();
+  el("message").textContent = count + " lan\xE7amento(s) exclu\xEDdo(s).";
+  render();
+}
 function renderSettings() {
   const info = data.importInfo;
   const imported = info?.fileName ? '<div class="import-summary"><strong>Planilha importada</strong><span>' + esc(info.fileName) + "</span><span>" + Number(info.monthCount || 0) + " meses \xB7 " + esc(info.importedAt || "") + "</span></div>" : '<p class="hint">Nenhuma planilha foi importada nesta conta ainda.</p>';
   const importPanel = '<section class="panel pad"><h2>Alimentar o painel pela planilha</h2><p>Importe sua planilha Excel para preencher os meses, os lan\xE7amentos e o dashboard. Os dados importados ficam sincronizados com sua conta.</p>' + imported + '<label class="settings-option"><input id="replaceExisting" type="checkbox" checked> Substituir os dados atuais pelos dados do arquivo importado</label><p class="hint">A importa\xE7\xE3o atualiza o painel assim que termina. Exporte um backup antes de substituir dados que queira guardar.</p><button class="primary" id="import">Escolher planilha Excel</button></section>';
-  const backupPanel = '<section class="panel pad"><h2>Backup dos dados</h2><p>Exporte uma c\xF3pia dos lan\xE7amentos e das anota\xE7\xF5es para guardar ou transferir para outra conta.</p><div class="tools"><button id="backup" class="primary">Exportar backup</button><button id="restoreBackup">Restaurar backup</button></div><p class="hint">Restaurar backup substitui os dados desta conta.</p></section>';
-  return '<section class="settings"><nav class="settings-tabs" aria-label="Abas de configura\xE7\xF5es"><button data-settings-tab="import" aria-current="' + (settingsTab === "import") + '">Importa\xE7\xE3o de planilha</button><button data-settings-tab="backup" aria-current="' + (settingsTab === "backup") + '">Dados e backup</button></nav>' + (settingsTab === "import" ? importPanel : backupPanel) + "</section>";
+  const backupPanel = '<section class="panel pad"><h2>Backup dos dados</h2><p>Exporte uma c\xF3pia dos lan\xE7amentos e das anota\xE7\xF5es para guardar ou transferir para outra conta.</p><div class="tools"><button id="backup" class="primary">Exportar backup</button><button id="restoreBackup">Restaurar backup</button></div><p class="hint">Restaurar backup substitui os dados desta conta.</p><hr><h2>Planilha</h2><p>Baixe os lan\xE7amentos em CSV para abrir no Excel. Para restaurar todos os dados do painel, use o backup JSON acima.</p><div class="tools"><button id="downloadSheet">Baixar planilha no dispositivo</button><button id="shareSheet">Compartilhar planilha (Google Drive)</button><button id="import">Importar Excel do dispositivo</button><a href="https://drive.google.com/" target="_blank" rel="noopener noreferrer">Abrir Google Drive</a></div><label class="settings-option"><input id="replaceExisting" type="checkbox"> Substituir os dados mensais</label><p class="hint">Para importar do Drive, selecione-o no explorador de arquivos ou baixe o Excel no Drive primeiro. Para salvar, escolha Drive no menu de compartilhamento, se dispon\xEDvel, ou envie o CSV baixado pelo site do Drive.</p></section>';
+  const appearancePanel = '<section class="panel pad"><h2>Apar\xEAncia</h2><p>Escolha o tema usado no painel financeiro. A altera\xE7\xE3o \xE9 aplicada imediatamente e fica salva neste navegador.</p><label for="themeChoice">Tema do painel<select id="themeChoice"><option value="light" ' + (theme === "light" ? "selected" : "") + '>Dia \u2014 tema claro</option><option value="dark" ' + (theme === "dark" ? "selected" : "") + '>Noite \u2014 tema escuro</option></select></label><p class="hint">Sua escolha pode ser diferente em cada dispositivo ou navegador.</p></section>';
+  return '<section class="settings"><nav class="settings-tabs" aria-label="Abas de configura\xE7\xF5es"><button data-settings-tab="import" aria-current="' + (settingsTab === "import") + '">Importa\xE7\xE3o de planilha</button><button data-settings-tab="backup" aria-current="' + (settingsTab === "backup") + '">Dados e backup</button><button data-settings-tab="appearance" aria-current="' + (settingsTab === "appearance") + '">Apar\xEAncia</button></nav>' + (settingsTab === "import" ? importPanel : settingsTab === "backup" ? backupPanel : appearancePanel) + "</section>";
 }
 function installmentCount() {
-  return control("payment").value === "credit" ? control("count").valueAsNumber : 1;
+  if (control("payment").value === "credit") return control("count").valueAsNumber;
+  return control("recurrence").value === "monthly" ? control("recurrenceCount").valueAsNumber : 1;
 }
 function updatePayment() {
   const credit = control("payment").value === "credit";
+  if (credit) control("recurrence").value = "none";
+  const recurring = !credit && control("recurrence").value === "monthly";
   const count = installmentCount();
   const divided = credit && count > 1 && !editing;
+  const repeat = recurring && !editing;
   el("countField").hidden = !credit;
   control("count").disabled = !credit || Boolean(editing);
   control("count").required = credit && !editing;
   control("count").max = maxInstallments;
-  control("amount").required = divided;
-  control("amount").min = divided ? "0.01" : "";
+  el("recurrenceCountField").hidden = !recurring;
+  control("recurrence").disabled = credit || Boolean(editing);
+  control("recurrenceCount").disabled = !recurring || Boolean(editing);
+  control("recurrenceCount").required = repeat;
+  control("recurrenceCount").max = maxInstallments;
+  el("recurrenceHint").hidden = !credit;
+  control("amount").required = divided || repeat;
+  control("amount").min = divided || repeat ? "0.01" : "";
   control("amount").setCustomValidity("");
-  el("amountLabel").textContent = editing && el("installmentInfo").textContent ? "Valor da parcela (R$)" : divided ? "Valor total da compra (R$)" : "Valor (R$)";
+  el("amountLabel").textContent = editing && el("installmentInfo").textContent ? "Valor do pagamento (R$)" : divided ? "Valor total da compra (R$)" : repeat ? "Valor por pagamento (R$)" : "Valor (R$)";
   const preview = el("installmentPreview");
   preview.textContent = credit && !divided ? "Em 1x, a d\xEDvida fica apenas no m\xEAs selecionado." : "";
-  if (!divided) return;
-  preview.textContent = "As parcelas come\xE7am em " + monthLabel(month) + " de " + year + ".";
-  if (!control("amount").value || !control("count").validity.valid || !control("amount").validity.valid) return;
+  if (!divided && !repeat) return;
+  preview.textContent = repeat ? "Os pagamentos come\xE7am em " + monthLabel(month) + " de " + year + "." : "As parcelas come\xE7am em " + monthLabel(month) + " de " + year + ".";
+  const countControl = repeat ? control("recurrenceCount") : control("count");
+  if (!control("amount").value || !countControl.validity.valid || !control("amount").validity.valid) return;
   try {
-    const installments = allocateInstallments(year, month, control("amount").valueAsNumber, count);
-    const first2 = installments[0], last = installments.at(-1);
+    const schedule = repeat ? allocateRecurringPayments(year, month, control("amount").valueAsNumber, count) : allocateInstallments(year, month, control("amount").valueAsNumber, count);
+    const first2 = schedule[0], last = schedule.at(-1);
     const values = first2.amount === last.amount ? fmt(first2.amount) : fmt(last.amount) + " a " + fmt(first2.amount);
-    preview.textContent = count + " parcelas de " + values + " \xB7 " + monthLabel(month) + " de " + year + " at\xE9 " + monthLabel(last.month) + " de " + last.year + ".";
+    preview.textContent = repeat ? count + " pagamentos de " + values + " \xB7 " + monthLabel(month) + " de " + year + " at\xE9 " + monthLabel(last.month) + " de " + last.year + "." : count + " parcelas de " + values + " \xB7 " + monthLabel(month) + " de " + year + " at\xE9 " + monthLabel(last.month) + " de " + last.year + ".";
   } catch (error) {
     preview.textContent = error.message;
     control("amount").setCustomValidity(error.message);
   }
 }
-for (const field of ["payment", "count", "amount"]) control(field).addEventListener("input", updatePayment);
+for (const field of ["payment", "count", "recurrence", "recurrenceCount", "amount"]) control(field).addEventListener(["payment", "recurrence"].includes(field) ? "change" : "input", updatePayment);
 function edit(id) {
   const item = currentItems().find((i) => i.id === id);
   editing = item?.id ?? null;
@@ -21540,6 +21721,8 @@ function edit(id) {
   el("installmentInfo").textContent = item?.installment ? installmentLabel(item) + " \xB7 altera\xE7\xF5es valem para este lan\xE7amento." : "";
   control("payment").value = "single";
   control("count").value = "1";
+  control("recurrence").value = "none";
+  control("recurrenceCount").value = "2";
   updatePayment();
   el("editor").showModal();
 }
@@ -21559,7 +21742,7 @@ form.addEventListener("submit", (event) => {
   } else {
     let schedule;
     try {
-      schedule = allocateInstallments(year, month, fields.amount, installmentCount());
+      schedule = control("payment").value !== "credit" && control("recurrence").value === "monthly" ? allocateRecurringPayments(year, month, fields.amount, installmentCount()) : allocateInstallments(year, month, fields.amount, installmentCount());
     } catch (error) {
       control("amount").setCustomValidity(error.message);
       control("amount").reportValidity();
@@ -21569,7 +21752,7 @@ form.addEventListener("submit", (event) => {
       const destination = data.records[entry.year + "-" + entry.month] ??= empty();
       destination.items.push({ ...fields, id: crypto.randomUUID(), valueLabel: "", amount: entry.amount, status: index === 0 ? fields.status : "Falta pagar", ...entry.installment && { installment: entry.installment } });
     }
-    if (schedule.length > 1) el("message").textContent = schedule.length + " parcelas lan\xE7adas nos meses correspondentes.";
+    if (schedule.length > 1) el("message").textContent = schedule[0].installment?.type === "recurrence" ? schedule.length + " pagamentos recorrentes lan\xE7ados nos meses correspondentes." : schedule.length + " parcelas lan\xE7adas nos meses correspondentes.";
   }
   save();
   el("editor").close();
@@ -21631,13 +21814,38 @@ el("content").addEventListener("click", (e) => {
     el("file").click();
   }
   if (button.id === "backup") exportBackup();
+  if (button.id === "downloadSheet" || button.id === "shareSheet") exportSheet(button.id === "shareSheet");
 });
 el("content").onclick = (e) => {
   const button = e.target.closest("button");
   if (!button) return;
+  if (button.dataset.bulkDebtAction === "return") {
+    returnSelectedDebtsToPeriod();
+    return;
+  }
+  if (button.dataset.bulkDebtAction === "delete") {
+    deleteSelectedDebts();
+    return;
+  }
   if (button.id === "add") edit(null);
   if (button.dataset.edit) edit(button.dataset.edit);
   if (button.dataset.moveDebt) moveToDebts(button.dataset.moveDebt);
+  if (button.dataset.editDebt) {
+    const item = data.debts.find((d) => d.id === button.dataset.editDebt);
+    if (!item) return;
+    const raw = prompt("Novo valor em reais para " + item.name, item.amount == null ? "" : item.amount.toFixed(2).replace(".", ","));
+    if (raw === null) return;
+    const value = raw.trim();
+    if (!/^-?\d{1,12}([.,]\d{1,2})?$/.test(value)) {
+      el("message").textContent = "Informe um valor como 250,00.";
+      return;
+    }
+    item.amount = Number(value.replace(",", "."));
+    item.valueLabel = "";
+    save();
+    el("message").textContent = "Valor da d\xEDvida atualizado.";
+    render();
+  }
   if (button.dataset.returnDebt) returnDebtToMonth(button.dataset.returnDebt);
   if (button.dataset.month != null) {
     month = button.dataset.month;
@@ -21663,17 +21871,44 @@ el("content").oninput = (e) => {
 };
 el("content").onchange = (e) => {
   const t = e.target;
+  if (t.matches("[data-select-all-debts]")) {
+    if (t.checked) for (const item of data.debts || []) selectedDebtIds.add(item.id);
+    else selectedDebtIds.clear();
+    render();
+    return;
+  }
+  if (t.matches("[data-debt-select]")) {
+    if (t.checked) selectedDebtIds.add(t.dataset.debtSelect);
+    else selectedDebtIds.delete(t.dataset.debtSelect);
+    render();
+    return;
+  }
+  if (t.id === "debtTargetMonth") {
+    debtTargetMonth = t.value;
+    debtTargetTouched = true;
+    return;
+  }
+  if (t.id === "debtTargetYear") {
+    if (!t.validity.valid || !/^\d{4}$/.test(t.value)) {
+      el("message").textContent = "Informe um ano v\xE1lido entre 1900 e 9999.";
+      t.value = debtTargetYear;
+      return;
+    }
+    debtTargetYear = t.value;
+    debtTargetTouched = true;
+    return;
+  }
+  if (t.id === "themeChoice") {
+    theme = t.value === "dark" ? "dark" : "light";
+    try {
+      localStorage.setItem(themeStorage, theme);
+    } catch {
+    }
+    applyTheme();
+  }
   if (t.id === "filter") {
     filter = t.value;
     render();
-  }
-  if (t.dataset.debtStatus) {
-    const debt = (data.debts || []).find((item) => item.id === t.dataset.debtStatus);
-    if (debt) {
-      debt.status = t.value;
-      save();
-      render();
-    }
   }
   if (t.dataset.status) {
     const item = currentItems().find((i) => i.id === t.dataset.status);
@@ -21699,7 +21934,7 @@ function validateBackup(backup) {
   if (!Array.isArray(backup.debts)) throw Error("O backup cont\xE9m uma lista de d\xEDvidas inv\xE1lida.");
   const debtIds = /* @__PURE__ */ new Set();
   for (const debt of backup.debts) {
-    if (!debt || typeof debt.id !== "string" || !debt.id || debtIds.has(debt.id) || typeof debt.name !== "string" || !numeric(debt.amount) || typeof debt.status !== "string" || !/^\d{4}-(?:[0-9]|1[01])$/.test(debt.originPeriod) || !optionalText(debt.note) || !optionalText(debt.description) || !optionalText(debt.valueLabel)) throw Error("O backup cont\xE9m uma d\xEDvida movida inv\xE1lida.");
+    if (!debt || typeof debt.id !== "string" || !debt.id || debtIds.has(debt.id) || typeof debt.name !== "string" || !numeric(debt.amount) || typeof debt.status !== "string" || !/^\d{4}-(?:[0-9]|1[01])(?:-\d+)?$/.test(debt.originPeriod) || !optionalText(debt.note) || !optionalText(debt.description) || !optionalText(debt.valueLabel)) throw Error("O backup cont\xE9m uma d\xEDvida movida inv\xE1lida.");
     const installment = debt.installment;
     if (installment != null && (!Number.isInteger(installment.number) || !Number.isInteger(installment.count) || installment.count < 2 || installment.count > maxInstallments || installment.number < 1 || installment.number > installment.count)) throw Error("O backup cont\xE9m uma parcela inv\xE1lida.");
     debtIds.add(debt.id);
@@ -21727,7 +21962,7 @@ el("file").onchange = async (e) => {
     if (file.size > 15e6) throw Error("Selecione um arquivo de at\xE9 15 MB.");
     const json = importMode === "backup";
     const next = validateBackup(json ? JSON.parse(await file.text()) : await readWorkbook(file));
-    const replace = el("replaceExisting")?.checked ?? true;
+    const replace = json || (el("replaceExisting")?.checked ?? true);
     if (replace && (Object.keys(data.records).length || data.agenda || (data.debts || []).length) && !confirm("Substituir os dados desta conta pelo arquivo selecionado?")) {
       el("message").textContent = "Opera\xE7\xE3o cancelada.";
       return;
@@ -21758,6 +21993,33 @@ el("file").onchange = async (e) => {
     e.target.value = "";
   }
 };
+async function exportSheet(share) {
+  const cell = (value) => {
+    let s = String(value ?? "");
+    if (typeof value === "string" && /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(s)) s = "'" + s;
+    return '"' + s.replaceAll('"', '""') + '"';
+  };
+  const rows = [["\xC1rea", "Per\xEDodo", "D\xEDvida", "Valor (R$)", "Parcela", "Status", "Descri\xE7\xE3o", "Anota\xE7\xF5es"]];
+  const add = (area, key, i) => rows.push([area, periodName(key), i.name, i.amount == null ? i.valueLabel : i.amount.toFixed(2).replace(".", ","), installmentLabel(i), i.status, i.description, i.note]);
+  for (const [key, p] of Object.entries(data.records).sort()) for (const item of p.items) add("Mensal", key, item);
+  for (const item of data.debts || []) add("D\xEDvidas", item.originPeriod, item);
+  const file = new File(["\uFEFF" + rows.map((row) => row.map(cell).join(";")).join("\r\n")], "controle-financeiro.csv", { type: "text/csv" });
+  if (share && navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      return;
+    } catch (error) {
+      if (error.name === "AbortError") return;
+    }
+  }
+  if (share) el("message").textContent = "Planilha baixada. Abra o Google Drive para enviar o arquivo.";
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1e3);
+}
 function exportBackup() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
   const link = document.createElement("a");
@@ -21832,6 +22094,7 @@ el("migrateLocal").onclick = async () => {
   data = pendingLocalData;
   pendingLocalData = null;
   localStorage.setItem(storage, JSON.stringify(data));
+  markPendingCloudSync(true);
   el("localImportPrompt").hidden = true;
   showApp();
   await writeCloudState();
@@ -21842,6 +22105,7 @@ el("startEmpty").onclick = async () => {
   pendingLocalData = null;
   el("localImportPrompt").hidden = true;
   localStorage.setItem(storage, JSON.stringify(data));
+  markPendingCloudSync(true);
   showApp();
   await writeCloudState();
 };
@@ -21854,6 +22118,27 @@ el("signOut").onclick = async () => {
     return;
   }
 };
+window.addEventListener("online", () => {
+  updateOfflineNotice();
+  if (activeUser && hasPendingCloudSync()) writeCloudState();
+});
+window.addEventListener("offline", updateOfflineNotice);
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  el("installApp").hidden = false;
+});
+el("installApp").onclick = async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  el("installApp").hidden = true;
+};
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  el("installApp").hidden = true;
+});
 supabase.auth.onAuthStateChange((event, session) => {
   if (event === "PASSWORD_RECOVERY") {
     authMode = "setPassword";
@@ -21866,6 +22151,9 @@ supabase.auth.onAuthStateChange((event, session) => {
   }, 0);
 });
 async function initialize() {
+  updateOfflineNotice();
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("./service-worker.js").catch(() => {
+  });
   setAuthMode("signin");
   showAuth();
   if (new URLSearchParams(window.location.hash.slice(1)).get("type") === "recovery") {
